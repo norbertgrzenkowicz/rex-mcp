@@ -2,16 +2,18 @@ import { z, type ZodRawShape } from "zod";
 import type { Config } from "./config.js";
 import type { EventLog } from "./events.js";
 import { parseBlockId, parseSessionId, type BlockId, type SessionId } from "./ids.js";
+import { captureAt, type Lifecycle } from "./lifecycle.js";
 import { classifyBlockMethod, classifyMethod } from "./methods.js";
 import type { Ownership } from "./ownership.js";
 import { effectiveProtectedLabels, type Access, type Rule, type SessionRef } from "./policy.js";
-import { RexError, type RexCli } from "./rex.js";
+import type { RexCli } from "./rex.js";
 
 export interface Core {
   rex: RexCli;
   config: Config;
   owned: Ownership;
   events: EventLog;
+  lifecycle: Lifecycle;
 }
 
 export interface Target {
@@ -86,124 +88,10 @@ function scope(ctx: Ctx): string[] {
   ];
 }
 
-async function pruneOwned(ctx: Ctx): Promise<void> {
-  const { sessions } = await ctx.rex.json<{ sessions: { session_id: string }[] }>(["ls", "--json"]);
-  ctx.owned.prune(new Set(sessions.map((s) => parseSessionId(s.session_id))));
-}
-
-async function liveSessions(ctx: Ctx) {
+async function listLiveSessions(ctx: Ctx) {
   const { sessions } = await ctx.rex.json<{ sessions: { session_id: string; label: string }[] }>(["ls", "--json"]);
   ctx.owned.prune(new Set(sessions.map((s) => parseSessionId(s.session_id))));
-  return sessions.map((s) => ({ ...s, owned: ctx.owned.has(s.session_id as SessionId) }));
-}
-
-interface CaptureOptions {
-  format?: "text" | "html" | "vt";
-  tail_lines?: number;
-  unwrap?: boolean;
-  max_bytes?: number;
-}
-
-async function captureAt(rex: RexCli, session: SessionId, block: BlockId | undefined, o: CaptureOptions): Promise<string> {
-  const args = [
-    "capture", "-s", session, ...(block ? ["-b", block] : []),
-    "--trim", `--format=${o.format ?? "text"}`, ...(o.unwrap ? ["--unwrap"] : []),
-  ];
-  let text = await rex.run(args);
-  if (o.tail_lines !== undefined) text = text.replace(/\n$/, "").split("\n").slice(-o.tail_lines).join("\n");
-  const bytes = Buffer.from(text);
-  const max = o.max_bytes ?? 200_000;
-  if (bytes.length <= max) return text;
-  return `[rex-mcp: truncated ${bytes.length - max} bytes from the front]\n${bytes.subarray(bytes.length - max).toString()}`;
-}
-
-async function capture(ctx: Ctx, o: CaptureOptions): Promise<string> {
-  return captureAt(ctx.rex, requireSession(ctx), ctx.target.block, o);
-}
-
-export interface RunCreated {
-  block_ids?: string[];
-  window_id?: string;
-}
-
-/** Rex writes the creation JSON, then waits. A second line, if any, is not the creation result. */
-export function parseRunCreated(stdout: string): RunCreated | undefined {
-  const trimmed = stdout.trim();
-  if (!trimmed) return undefined;
-  for (const candidate of [trimmed, trimmed.split("\n")[0] ?? ""]) {
-    try {
-      const value = JSON.parse(candidate) as RunCreated;
-      if (value && typeof value === "object") return value;
-    } catch {
-      // try the other shape
-    }
-  }
-  return undefined;
-}
-
-export function rexRunArgs(input: {
-  session: string;
-  block?: string;
-  cwd?: string;
-  split?: string;
-  ratio?: number;
-  label?: string;
-  keepOpen?: boolean;
-  wait?: boolean;
-  command: readonly string[];
-}): string[] {
-  return [
-    "run", "--json", "--focus=false", "-s", input.session,
-    ...(input.block ? ["-b", input.block] : []),
-    ...(input.cwd ? ["-c", input.cwd] : []),
-    ...(input.split ? [`--split=${input.split}`] : []),
-    ...(input.ratio !== undefined ? ["--ratio", String(input.ratio)] : []),
-    ...(input.label ? ["--label", input.label] : []),
-    // A waited run holds the block open so its output can be captured, then closes it.
-    ...(input.keepOpen || input.wait ? ["--keep-open"] : []),
-    ...(input.wait ? ["--wait"] : []),
-    "--",
-    ...input.command,
-  ];
-}
-
-function rememberBlocks(ctx: Ctx, session: SessionId, ids: readonly string[] | undefined): void {
-  for (const id of ids ?? []) {
-    if (id.startsWith("block:")) ctx.owned.addBlock(parseBlockId(id), session);
-  }
-}
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-async function closeCreated(ctx: Ctx, session: SessionId, created: RunCreated, closeWindow: boolean): Promise<void> {
-  const ids = (created.block_ids ?? []).filter((id) => id.startsWith("block:"));
-  for (const id of ids) {
-    await ctx.rex.run(["block", "close", "-s", session, id]);
-    ctx.owned.removeBlock(parseBlockId(id));
-  }
-  // block.close already closes a window whose last block went away. If Rex left
-  // the window behind, close it only when nothing else is still in it. A
-  // failure here does not undo the block close.
-  if (!closeWindow || !created.window_id?.startsWith("window:")) return;
-  try {
-    const { blocks } = await ctx.rex.json<{ blocks: { window_id?: string }[] }>(["block", "ls", "-s", session, "--json"]);
-    if (blocks.some((b) => b.window_id === created.window_id)) return;
-    await ctx.rex.run(["window", "close", "-s", session, created.window_id]);
-  } catch {
-    // The window already closed with its last block.
-  }
-}
-
-async function waitExit(ctx: Ctx, block: BlockId, timeoutSeconds: number) {
-  const args = ["wait", "-s", requireSession(ctx), block, "--for", `${timeoutSeconds}s`, "--json"];
-  const r = await ctx.rex.exec(args, { timeoutMs: (timeoutSeconds + 15) * 1000 });
-  const payload = r.stdout.trim() ? (JSON.parse(r.stdout) as { exit_code?: number }) : undefined;
-  if (typeof payload?.exit_code === "number") return { done: true, timed_out: false, exit_code: payload.exit_code };
-  if (/timed out/.test(r.stderr)) return { done: false, timed_out: true };
-  if (r.code === 0) return { done: true, timed_out: false };
-  throw new RexError(args, r.code, r.stderr, r.stdout);
+  return sessions.map((s) => ({ ...s, owned: ctx.owned.has(parseSessionId(s.session_id)) }));
 }
 
 const session = z.string().describe("Session label or ID");
@@ -220,7 +108,7 @@ export const tools: Tool[] = [
       const [whoami, version] = await Promise.all([
         ctx.rex.json(["whoami", "--json"]),
         ctx.rex.json(["api", "call", "server.version"]),
-        pruneOwned(ctx),
+        listLiveSessions(ctx),
       ]);
       const { writeAllowlist, unblockMethods, allowLua, allowClientActions, server } = ctx.config;
       return {
@@ -228,6 +116,7 @@ export const tools: Tool[] = [
         version,
         owned: ctx.owned.list(),
         blocks: ctx.owned.listBlocks(),
+        ...(ctx.lifecycle.lastSweep ? { last_sweep: ctx.lifecycle.lastSweep } : {}),
         policy: {
           writeAllowlist,
           unblockMethods,
@@ -248,7 +137,7 @@ export const tools: Tool[] = [
     async handler({ kind }, ctx) {
       switch (kind) {
         case "sessions":
-          return { sessions: await liveSessions(ctx) };
+          return { sessions: await listLiveSessions(ctx) };
         case "windows":
           return ctx.rex.json(["window", "ls", "-s", requireSession(ctx), "--json"]);
         case "blocks":
@@ -278,9 +167,8 @@ export const tools: Tool[] = [
       unwrap: z.boolean().optional(),
       max_bytes: z.number().int().positive().optional().describe("Default 200000; truncated from the front"),
     },
-    async handler(args, ctx) {
-      requireSession(ctx);
-      return capture(ctx, args);
+    handler(args, ctx) {
+      return captureAt(ctx.rex, requireSession(ctx), ctx.target.block, args);
     },
   }),
   tool({
@@ -307,7 +195,7 @@ export const tools: Tool[] = [
     input: { session: session.optional(), block: block.optional(), text: z.string(), enter: z.boolean().optional() },
     async handler({ text, enter }, ctx) {
       await ctx.rex.run(["send", ...scope(ctx)], { stdin: text });
-      if (enter) await ctx.rex.run(["send-key", ...scope(ctx), "enter"]);
+      if (enter) await ctx.rex.run(["send-key", ...scope(ctx), "--", "enter"]);
       return { sent: true };
     },
   }),
@@ -317,14 +205,14 @@ export const tools: Tool[] = [
     access: "write-session",
     input: { session: session.optional(), block: block.optional(), keys: z.array(z.string()).min(1) },
     async handler({ keys }, ctx) {
-      await ctx.rex.run(["send-key", ...scope(ctx), ...keys]);
+      await ctx.rex.run(["send-key", ...scope(ctx), "--", ...keys]);
       return { sent: true };
     },
   }),
   tool({
     name: "rex_run",
     description:
-      "Run a command in a new block (a new window, or a split beside `anchor_block`). Never takes focus. With `wait_seconds`, wait until the command exits, return its screen as `output`, and close the block (and its window, when this block was the only one). That is the default for a one-off command. Set `keep_open` true to leave the block up after it exits, for a dev server or an interactive agent. If the wait times out, the program is still running and the block stays open; close it with rex_block_close if you are done with it. Without `wait_seconds` the call returns once the block exists and does not close it. Rex closes that block when the program exits, unless `keep_open` is true. Nothing is closed for being idle. A long-lived program closes its own block when it finishes by running `rex-mcp close` (see the README). That command refuses wispy-fjord, tmux session claude-rc, and claude --remote-control.",
+      "Run a command in a new block (a new window, or a split beside `anchor_block`). Never takes focus. With `wait_seconds`, wait until the command exits, return its screen as `output`, and close the block; Rex closes a window whose last block closed. That is the default for a one-off command. Set `keep_open` true to leave the block up after it exits, for a dev server or an interactive agent. If the wait times out, the program is still running and the block stays open unless `close_on_timeout` is true; close it with rex_block_close if you are done with it. Without `wait_seconds` the call returns once the block exists and does not close it. Rex closes that block when the program exits, unless `keep_open` is true. Nothing is closed for being idle. A long-lived program closes its own block when it finishes by running `rex-mcp close` (see the README). That command refuses wispy-fjord, tmux session claude-rc, and claude --remote-control.",
     access: "write-session",
     input: {
       session: session.optional(),
@@ -336,61 +224,24 @@ export const tools: Tool[] = [
       label: z.string().optional(),
       keep_open: z.boolean().optional(),
       wait_seconds: z.number().positive().max(3600).optional(),
+      close_on_timeout: z.boolean().optional(),
+      tail_lines: z.number().int().positive().optional(),
+      max_bytes: z.number().int().positive().optional(),
     },
     async handler(a, ctx) {
-      const session = requireSession(ctx);
-      const argv = rexRunArgs({
-        session,
-        block: ctx.target.block,
+      return ctx.lifecycle.run(requireSession(ctx), {
+        command: a.command,
         cwd: a.cwd,
         split: a.split,
+        anchorBlock: ctx.target.block,
         ratio: a.ratio,
         label: a.label,
-        keepOpen: a.keep_open,
-        wait: a.wait_seconds !== undefined,
-        command: a.command,
+        keepOpen: a.keep_open === true,
+        waitSeconds: a.wait_seconds,
+        closeOnTimeout: a.close_on_timeout,
+        tailLines: a.tail_lines,
+        maxBytes: a.max_bytes,
       });
-      if (a.wait_seconds === undefined) {
-        const created = await ctx.rex.json<RunCreated>(argv);
-        if (created?.block_ids) rememberBlocks(ctx, session, created.block_ids);
-        return created ? { ...created, closed: false } : created;
-      }
-      const r = await ctx.rex.exec(argv, { timeoutMs: a.wait_seconds * 1000 });
-      const created = parseRunCreated(r.stdout);
-      if (!created) throw new RexError(argv, r.code, r.stderr, r.stdout);
-      rememberBlocks(ctx, session, created.block_ids);
-      const blockId = created.block_ids?.find((id) => id.startsWith("block:"));
-      let output: string | undefined;
-      let captureError: string | undefined;
-      if (blockId) {
-        try {
-          output = await captureAt(ctx.rex, session, parseBlockId(blockId), { unwrap: true });
-        } catch (err) {
-          captureError = errorText(err);
-        }
-      }
-      let closed = false;
-      let closeError: string | undefined;
-      // A timeout means the program is still running. Leave it. keep_open leaves it after exit too.
-      if (!r.timedOut && a.keep_open !== true) {
-        try {
-          await closeCreated(ctx, session, created, !a.split);
-          closed = true;
-        } catch (err) {
-          closeError = errorText(err);
-        }
-      }
-      const wait = r.timedOut
-        ? { done: false as const, timed_out: true as const }
-        : { done: true as const, timed_out: false as const, exit_code: r.code };
-      return {
-        ...created,
-        output,
-        ...(captureError ? { capture_error: captureError } : {}),
-        closed,
-        ...(closeError ? { close_error: closeError } : {}),
-        wait,
-      };
     },
   }),
   tool({
@@ -405,9 +256,10 @@ export const tools: Tool[] = [
       command: command.optional(),
     },
     async handler(a, ctx) {
+      if (a.label?.startsWith("-")) throw new Error("input: session label must not start with '-'");
       const created = await ctx.rex.json<{
         session_id: string;
-        initial_windows: { window_id: string; block_ids: string[] }[];
+        initial_windows?: { window_id: string; block_ids: string[] }[];
       }>([
         "new", ...(a.label ? [a.label] : []), "--json",
         ...(a.cwd ? ["-c", a.cwd] : []),
@@ -416,8 +268,14 @@ export const tools: Tool[] = [
       ]);
       const id = parseSessionId(created.session_id);
       ctx.owned.add(id);
-      for (const window of created.initial_windows) rememberBlocks(ctx, id, window.block_ids);
-      const first = created.initial_windows[0];
+      for (const window of created.initial_windows ?? []) {
+        for (const bid of window.block_ids ?? []) {
+          if (typeof bid === "string" && bid.startsWith("block:")) {
+            ctx.owned.addBlock(parseBlockId(bid), id, { reapable: false });
+          }
+        }
+      }
+      const first = created.initial_windows?.[0];
       return { ...created, session_id: id, window_id: first?.window_id, block_id: first?.block_ids[0] };
     },
   }),
@@ -428,9 +286,8 @@ export const tools: Tool[] = [
     input: { session },
     async handler(_, ctx) {
       const id = requireSession(ctx);
-      await ctx.rex.run(["kill", id]);
-      ctx.owned.remove(id);
-      return { killed: id };
+      const res = await ctx.lifecycle.killSession(id);
+      return { killed: id, ...(res.already_gone ? { already_gone: true } : {}) };
     },
   }),
   tool({
@@ -440,8 +297,8 @@ export const tools: Tool[] = [
     access: "close-block",
     input: { session: session.optional(), block },
     async handler(_, ctx) {
-      await ctx.rex.run(["block", "close", "-s", requireSession(ctx), requireBlock(ctx)]);
-      return { closed: ctx.target.block };
+      const res = await ctx.lifecycle.closeBlock(requireSession(ctx), requireBlock(ctx));
+      return { closed: ctx.target.block, ...(res.already_gone ? { already_gone: true } : {}) };
     },
   }),
   tool({
@@ -462,7 +319,7 @@ export const tools: Tool[] = [
   tool({
     name: "rex_wait",
     description:
-      "Wait on a block. `until: exit` waits for the terminal's program to exit; `until: match` polls the capture for `pattern` (a JS regex). Returns {done, timed_out, exit_code?, match?}.",
+      "Wait on a block. `until: exit` waits for the terminal's program to exit; `until: match` watches the capture for `pattern` (a JS regex) and wakes on block activity or exit. Returns {done, timed_out, exit_code?, match?}.",
     access: "read",
     input: {
       session: session.optional(),
@@ -474,16 +331,9 @@ export const tools: Tool[] = [
     async handler(a, ctx) {
       const timeout = a.timeout_seconds ?? 30;
       const b = requireBlock(ctx);
-      if (a.until === "exit") return waitExit(ctx, b, timeout);
+      if (a.until === "exit") return ctx.lifecycle.waitExit(requireSession(ctx), b, timeout);
       if (a.pattern === undefined) throw new Error("input: `until: match` needs `pattern`");
-      const re = new RegExp(a.pattern, "m");
-      const deadline = Date.now() + timeout * 1000;
-      for (;;) {
-        const m = re.exec(await capture(ctx, { unwrap: true }));
-        if (m) return { done: true, timed_out: false, match: m[0] };
-        if (Date.now() >= deadline) return { done: false, timed_out: true };
-        await new Promise((r) => setTimeout(r, 250));
-      }
+      return ctx.lifecycle.waitMatch(requireSession(ctx), b, new RegExp(a.pattern, "m"), timeout);
     },
   }),
   tool({
@@ -518,7 +368,10 @@ export const tools: Tool[] = [
     description: "Schemas and examples for one API method (rex api describe --json).",
     access: "read",
     input: { method: z.string() },
-    handler: ({ method }, ctx) => ctx.rex.json(["api", "describe", method, "--json"]),
+    handler: ({ method }, ctx) => {
+      if (method.startsWith("-")) throw new Error("input: method name must not start with '-'");
+      return ctx.rex.json(["api", "describe", method, "--json"]);
+    },
   }),
   tool({
     name: "rex_api_call",
@@ -527,9 +380,19 @@ export const tools: Tool[] = [
     access: "dynamic",
     input: { method: z.string(), args: z.record(z.string(), z.unknown()).optional(), session: session.optional() },
     async handler({ method, args }, ctx) {
+      if (method.startsWith("-")) throw new Error("input: method name must not start with '-'");
+      for (const key of Object.keys(args ?? {})) {
+        if (key !== "session_id" && key.toLowerCase() === "session_id") {
+          throw new Error(`input: args key ${JSON.stringify(key)} is a case variant of session_id`);
+        }
+      }
       const rule = classifyMethod(method, args, ctx.config.unblockMethods);
       const sessions = [...(ctx.target.session ? [ctx.target.session] : [])];
-      if (typeof args?.session_id === "string") sessions.push(await resolveSession(ctx.rex, args.session_id));
+      let argSession: SessionRef | undefined;
+      if (typeof args?.session_id === "string") {
+        argSession = await resolveSession(ctx.rex, args.session_id);
+        sessions.push(argSession);
+      }
       const blockId =
         typeof args?.block_id === "string" && args.block_id.startsWith("block:") ? parseBlockId(args.block_id) : undefined;
       ctx.authorize(rule, sessions, method, blockId);
@@ -541,7 +404,25 @@ export const tools: Tool[] = [
         const id = parseSessionId(result.session_id);
         ctx.owned.add(id);
         const windows = (result as { initial_windows?: { block_ids?: string[] }[] }).initial_windows;
-        for (const window of windows ?? []) rememberBlocks(ctx, id, window.block_ids);
+        for (const window of windows ?? []) {
+          for (const bid of window.block_ids ?? []) {
+            if (typeof bid === "string" && bid.startsWith("block:")) {
+              ctx.owned.addBlock(parseBlockId(bid), id, { reapable: false });
+            }
+          }
+        }
+      }
+      if (method === "block.close") {
+        const resultBlock = (result as { block_id?: unknown } | null)?.block_id;
+        const targetBlock =
+          blockId ??
+          ctx.target.block ??
+          (typeof resultBlock === "string" && resultBlock.startsWith("block:") ? parseBlockId(resultBlock) : undefined);
+        if (targetBlock) ctx.owned.removeBlock(targetBlock);
+      }
+      if (method === "session.destroy") {
+        const target = argSession?.id ?? ctx.target.session?.id;
+        if (target) ctx.owned.remove(target);
       }
       return result;
     },
@@ -568,6 +449,9 @@ export const tools: Tool[] = [
     },
     async handler(a, ctx) {
       if (Boolean(a.name) === Boolean(a.script)) throw new Error("input: give exactly one of `name` or `script`");
+      if (a.name !== undefined && (a.name.startsWith("-") || a.name.includes("/") || a.name.includes("\\") || /\.lua$/i.test(a.name))) {
+        throw new Error("input: action name must not start with '-', contain a path separator, or end with '.lua'");
+      }
       const sessions = ctx.target.session ? [ctx.target.session] : [];
       const tail = [...(a.args ? ["--args", JSON.stringify(a.args)] : []), ...scope(ctx), "--json"];
       if (a.script) {

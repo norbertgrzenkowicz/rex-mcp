@@ -125,20 +125,58 @@ and run the test suite in it, or wait for a long job to exit.
 | `rex_status`, `rex_list`, `rex_session_view`, `rex_capture`, `rex_block_info` | read |
 | `rex_events_poll`, `rex_wait`, `rex_api_list`, `rex_api_describe`, `rex_actions_list` | read |
 | `rex_session_create` | create |
-| `rex_send_text`, `rex_send_keys`, `rex_run`, `rex_session_kill`, `rex_block_close` | write |
+| `rex_send_text`, `rex_send_keys`, `rex_run` | write-session |
+| `rex_block_close` | close-block |
+| `rex_session_kill` | kill-session |
 | `rex_api_call`, `rex_action_do` | depends on the method or action |
 
-DESIGN.md describes each tool's arguments.
+DESIGN.md describes each tool's arguments. `rex_wait` with `until: match`
+subscribes to Rex events, wakes on block activity or exit, and backs off while
+the output is idle. `rex_run` creates the block first and then waits with
+`rex wait`, so it never depends on a combined `rex run --wait` result.
 
 ## Closing blocks when the work finishes
 
-A one-off command goes through `rex_run` with `wait_seconds`. The call waits for the command, returns its screen output, and closes the block. Rex closes the window as well when that block was the last one in it. Set `keep_open` to `true` to leave the block up after it exits. That is the opt-out for a dev server or an interactive agent.
+A one-off command goes through `rex_run` with `wait_seconds`. The call creates
+the block with `rex run --json --focus=false`, records it as owned and
+reapable, waits with `rex wait`, returns its screen output, and closes the
+block with `rex block close`. Rex closes the window as well when that block
+was the last one in it. Set `keep_open` to `true` to leave the block up after
+it exits and record it as non-reapable. That is the opt-out for a dev server
+or an interactive agent.
 
-Without `wait_seconds`, `rex_run` returns as soon as the block exists. The block stays while the program runs. Rex closes it when the program exits, unless `keep_open` is true. A wait that times out leaves the block running; close it with `rex_block_close` if you are done with it.
+Without `wait_seconds`, `rex_run` returns as soon as the block exists. The
+block stays while the program runs. Rex closes it when the program exits,
+unless `keep_open` is true. A wait that times out leaves the block running;
+set `close_on_timeout: true` to close it instead, or close it with
+`rex_block_close` if you are done with it.
 
 Nothing is closed for being idle. A long-lived program (Claude Code, OpenCode, a server) stays until it exits or its creator closes it.
 
-When that program is finished it can close the block it is running in:
+### Orphan sweep and janitor
+
+A built-in janitor runs every `janitorIntervalMs` and also listens to Rex
+events. It closes only owned `reapable: true` terminal blocks that are not in
+flight, report `last_exit !== null`, and have been exited for at least
+`reapGraceMs`. It kills owned sessions with no live blocks after
+`reapGraceMs`. It never touches running programs, idle shells, `keep_open` or
+legacy blocks, unowned sessions or blocks, or protected labels (`wispy-fjord`,
+`protectedSessionLabels`, `claude-rc`, and `claude --remote-control`).
+
+Run the same sweep by hand with:
+
+```sh
+node /path/to/rex-mcp/dist/stdio.js cleanup
+node /path/to/rex-mcp/dist/stdio.js cleanup --dry-run
+```
+
+The command prints a JSON `SweepReport`. `--dry-run` reports the planned
+closes, kills, and prunes without changing Rex or the ownership files. The
+last report appears as `last_sweep` in `rex_status`.
+
+### Closing from inside a program
+
+When a long-lived program is finished it can close the block it is running in:
 
 ```sh
 node /path/to/rex-mcp/dist/stdio.js close
@@ -182,10 +220,17 @@ If the systemd unit sets `REX_MCP_CONFIG`, put the same variable in the hook com
   printed, including secrets. Connect it only to an assistant you trust with
   that machine.
 - Writes need a target session that rex-mcp created or that `writeAllowlist`
-  names. A write without a session is refused.
+  names. A write without a session is refused. A `"*"` entry in
+  `writeAllowlist` is ignored and reported as a config warning.
+- Block closes need an owned session or a recorded block. Session kills need
+  an owned session; allowlisted sessions are never destroyed.
+- Protected labels (`wispy-fjord` plus `protectedSessionLabels`) are refused
+  on every MCP write, close, kill, and janitor action, even when owned or
+  allowlisted.
 - Sessions created through rex-mcp are owned. Blocks it creates are recorded
-  too, including blocks in an allowlisted session. Ownership survives restarts
-  through `stateFile`.
+  too, including blocks in an allowlisted session. Each entity is stored in
+  its own atomic file under `${stateFile}.d/`, so ownership survives restarts
+  and multiple processes can update it without a lock.
 - `rex-mcp close` only closes the block it is running in, and only when that
   block or its session was created by rex-mcp. It never touches `wispy-fjord`,
   a `claude-rc` tmux session, or anything under `claude --remote-control`.
@@ -209,12 +254,14 @@ Unknown fields are rejected.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `writeAllowlist` | `[]` | Session IDs or labels rex-mcp may write to besides the ones it created. |
+| `writeAllowlist` | `[]` | Session IDs or labels rex-mcp may write to besides the ones it created. `"*"` is ignored with a warning. |
 | `unblockMethods` | `[]` | Blocked API methods to allow, such as `server.stop`. Patterns ending in `.*` match a prefix. |
 | `allowLua` | `false` | Allow `rex_action_do` with `script`, and init.lua actions. |
 | `allowClientActions` | `false` | Allow actions performed by a connected Rex app, and `client.perform`. |
-| `stateFile` | `.state/owned.json` | Where created sessions and blocks are kept. Relative paths resolve against the repo directory. |
-| `protectedSessionLabels` | `[]` | Extra session labels `rex-mcp close` refuses. `wispy-fjord` is always refused, on top of this list. |
+| `stateFile` | `.state/owned.json` | Base name of the ownership store. Each entity lives under `${stateFile}.d/`. Relative paths resolve against the repo directory. |
+| `protectedSessionLabels` | `[]` | Extra session labels refused on every MCP write, close, kill, and janitor action. `wispy-fjord` is always refused, on top of this list. |
+| `janitorIntervalMs` | `60000` | Interval in milliseconds between automatic sweeps. `0` disables the periodic sweep. |
+| `reapGraceMs` | `30000` | Milliseconds an exited block or empty session must remain exited or empty before the janitor closes or kills it. |
 | `rexPath` | `rex` | The `rex` executable. |
 | `server` | unset | Passed as `rex -S SERVER`. Unset means the local server. |
 
@@ -225,13 +272,16 @@ npm test
 ```
 
 `npm test` builds, runs the unit tests, then the integration test. The unit
-tests need no Rex server. The integration test does: it creates a session
-named `rex-mcp-test-<random>`, runs every tool against it and kills it at the
-end. It checks that a waited `rex_run` returns output and closes its block,
-that `keep_open` leaves the block, that `rex-mcp close` removes a block this
-server created, and that the same command refuses a session that already
-existed. It checks that those pre-existing sessions are unchanged and that
-writes to them are refused.
+tests need no Rex server and include lifecycle, janitor, sweep planning, and
+CLI boundary checks. The integration test does need a Rex server: it creates a
+session named `rex-mcp-test-<random>`, runs every tool against it and kills it
+at the end. It checks that a waited `rex_run` returns output and closes its
+block, that `close_on_timeout` closes a timed-out block, that `keep_open`
+leaves the block, that a closed block leaves `rex_status.blocks`, that
+`rex-mcp close` removes a block this server created, that `rex-mcp cleanup
+--dry-run` exits 0 with a JSON report, and that the same close command refuses
+a session that already existed. It checks that those pre-existing sessions are
+unchanged and that writes to them are refused.
 
 ## License
 

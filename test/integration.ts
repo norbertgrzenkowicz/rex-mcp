@@ -106,6 +106,8 @@ async function refused(name: string, tool: ToolName, args: Record<string, unknow
 
 const label = `rex-mcp-test-${Math.random().toString(36).slice(2, 8)}`;
 let sessionId: string | undefined;
+let cleanupCliOk = false;
+let cleanupCliDetail = "";
 
 try {
   await client.connect(transport);
@@ -207,6 +209,15 @@ try {
     assert(!splitBlocks.blocks.some((b: any) => b.block_id === split.block_ids[0]), "split block is gone");
     const hung = await call("rex_run", { session: sessionId, command: ["sleep", "30"], wait_seconds: 2, label: "still-running" });
     assert(hung.wait.timed_out === true && hung.closed === false, `a timed-out run stays open, got ${JSON.stringify(hung)}`);
+    const timedClose = await call("rex_run", {
+      session: sessionId, command: ["sleep", "30"], wait_seconds: 2, close_on_timeout: true, label: "close-on-timeout",
+    });
+    assert(
+      timedClose.wait.timed_out === true && timedClose.closed === true,
+      `close_on_timeout closes a timed-out run, got ${JSON.stringify(timedClose)}`,
+    );
+    const afterTimedClose = await call("rex_list", { kind: "blocks", session: sessionId });
+    assert(!afterTimedClose.blocks.some((b: any) => b.block_id === timedClose.block_ids[0]), "close_on_timeout block is gone");
     await call("rex_block_close", { session: sessionId, block: hung.block_ids[0] });
     const close = spawnSync(process.execPath, [join(ROOT, "dist/stdio.js"), "close"], {
       encoding: "utf8",
@@ -275,6 +286,8 @@ try {
     await call("rex_block_close", { session: sessionId, block: exitBlock });
     const { blocks } = await call("rex_list", { kind: "blocks", session: sessionId });
     assert(!blocks.some((b: any) => b.block_id === exitBlock), "closed block is gone");
+    const status = await call("rex_status");
+    assert(!status.blocks.some((b: any) => b.block_id === exitBlock), "closed block left rex_status.blocks");
   });
 
   if (foreign) {
@@ -306,6 +319,29 @@ try {
   }, "client");
   await refused("write-without-session", "rex_api_call", { method: "session.set_label", args: { label: "x" } }, "write-session");
 
+  const cleanupRun = spawnSync(process.execPath, [join(ROOT, "dist/stdio.js"), "cleanup", "--dry-run"], {
+    encoding: "utf8",
+    env: { ...env, REX_MCP_CONFIG: configPath },
+  });
+  try {
+    const report = JSON.parse(cleanupRun.stdout);
+    cleanupCliOk =
+      cleanupRun.status === 0 &&
+      report?.dryRun === true &&
+      typeof report.prunedSessions === "number" &&
+      typeof report.prunedBlocks === "number" &&
+      Array.isArray(report.closedBlocks) &&
+      Array.isArray(report.killedSessions) &&
+      Array.isArray(report.skipped) &&
+      Array.isArray(report.errors);
+    cleanupCliDetail = cleanupCliOk
+      ? ""
+      : `status=${cleanupRun.status} stdout=${cleanupRun.stdout.slice(0, 200)}`;
+  } catch (err) {
+    cleanupCliOk = false;
+    cleanupCliDetail = `status=${cleanupRun.status} invalid JSON: ${(err as Error).message} stderr=${cleanupRun.stderr.slice(0, 200)}`;
+  }
+
   await check("rex_session_kill", async () => {
     await call("rex_session_kill", { session: sessionId });
     const { sessions } = await call("rex_list", { kind: "sessions" });
@@ -336,8 +372,9 @@ for (const tool of TOOLS) {
 }
 for (const line of policyLines) console.log(line);
 if (failures.has("setup")) console.log(`FAIL setup: ${failures.get("setup")}`);
-console.log(snapshotOk ? `PASS snapshot: ${before.length} pre-existing session(s) unchanged` : `FAIL snapshot: pre-existing sessions changed`);
+console.log(snapshotOk ? `PASS snapshot: ${before.length} pre-existing session(s) unchanged` : "FAIL snapshot: pre-existing sessions changed");
 console.log(leftovers.length === 0 ? "PASS cleanup: test session gone" : "FAIL cleanup: test session still exists");
+console.log(cleanupCliOk ? "PASS cleanup-cli: cleanup --dry-run returned a report" : `FAIL cleanup-cli: ${cleanupCliDetail}`);
 
 const ok =
   failures.size === 0 &&
@@ -345,5 +382,6 @@ const ok =
   policyLines.every((l) => l.startsWith("PASS")) &&
   policyLines.length === (foreign ? 5 : 4) + (foreign?.blocks[0] ? 1 : 0) &&
   snapshotOk &&
-  leftovers.length === 0;
+  leftovers.length === 0 &&
+  cleanupCliOk;
 process.exit(ok ? 0 : 1);

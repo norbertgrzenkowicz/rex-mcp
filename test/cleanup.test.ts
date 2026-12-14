@@ -19,8 +19,7 @@ import type { BlockId, SessionId } from "../src/ids.ts";
 import type { OwnershipSnapshot } from "../src/ownership.ts";
 import { Ownership } from "../src/ownership.ts";
 import { decide, effectiveProtectedLabels } from "../src/policy.ts";
-import { RexCli, type ExecResult } from "../src/rex.ts";
-import { parseRunCreated, rexRunArgs, tools, type Ctx, type RunCreated } from "../src/tools.ts";
+import { RexCli } from "../src/rex.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const asSession = (id: string) => id as SessionId;
@@ -305,187 +304,6 @@ test("loadConfig keeps extra protected labels and the state file override", () =
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("rexRunArgs holds a waited block open and leaves a fire-and-forget block to Rex", () => {
-  const waited = rexRunArgs({ session: "session:s", command: ["make", "test"], wait: true });
-  assert.ok(waited.includes("--wait") && waited.includes("--keep-open") && waited.includes("--focus=false"));
-  assert.deepEqual(waited.slice(-3), ["--", "make", "test"]);
-  const once = rexRunArgs({ session: "session:s", command: ["true"] });
-  assert.equal(once.includes("--keep-open"), false);
-  assert.equal(once.includes("--wait"), false);
-  const held = rexRunArgs({ session: "session:s", command: ["npm", "start"], keepOpen: true });
-  assert.ok(held.includes("--keep-open") && !held.includes("--wait"));
-  assert.deepEqual(parseRunCreated('{"block_ids":["block:a"],"window_id":"window:w"}\n{"exit":0}\n'), {
-    block_ids: ["block:a"],
-    window_id: "window:w",
-  });
-});
-
-function runTool() {
-  const tool = tools.find((t) => t.name === "rex_run");
-  assert.ok(tool);
-  return tool;
-}
-
-function handlerCtx(rex: unknown, owned: Ownership, block?: string): Ctx {
-  return {
-    rex: rex as Ctx["rex"],
-    config: {
-      writeAllowlist: [],
-      unblockMethods: [],
-      allowLua: false,
-      allowClientActions: false,
-      stateFile: join(tmpdir(), "unused-owned.json"),
-      rexPath: "rex",
-      protectedSessionLabels: [],
-      janitorIntervalMs: 60_000,
-      reapGraceMs: 30_000,
-      warnings: [],
-    },
-    owned,
-    events: {} as Ctx["events"],
-    target: { session: { id: asSession("session:s"), label: "work" }, ...(block ? { block: asBlock(block) } : {}) },
-    authorize() {},
-  };
-}
-
-test("a waited rex_run returns output and closes only the block it created", async () => {
-  const { owned, dir } = tempOwnership();
-  const calls: Call[] = [];
-  const created: RunCreated = { block_ids: ["block:new"], window_id: "window:new" };
-  const rex = {
-    async exec(args: string[], opts: { timeoutMs?: number }): Promise<ExecResult> {
-      calls.push({ method: "exec", args });
-      assert.equal(opts.timeoutMs, 5_000);
-      return { code: 4, stdout: JSON.stringify(created) + "\n", stderr: "", timedOut: false };
-    },
-    async run(args: string[]): Promise<string> {
-      calls.push({ method: "run", args });
-      if (args[0] === "capture") return "AUTOCLOSE_MARKER\n";
-      if (args[0] === "window") throw new Error("window already closed");
-      return "";
-    },
-    async json(args: string[]) {
-      calls.push({ method: "json", args });
-      return { blocks: [] };
-    },
-  };
-  const result = (await runTool().handler(
-    { command: ["sh", "-c", "echo AUTOCLOSE_MARKER; exit 4"], wait_seconds: 5, split: undefined },
-    handlerCtx(rex, owned),
-  )) as { output: string; closed: boolean; wait: { exit_code: number } };
-  assert.equal(result.closed, true);
-  assert.equal(result.output, "AUTOCLOSE_MARKER\n");
-  assert.equal(result.wait.exit_code, 4);
-  assert.deepEqual(
-    calls.map((c) => `${c.method}:${c.args[0]}`),
-    ["exec:run", "run:capture", "run:block", "json:block", "run:window"],
-  );
-  assert.deepEqual(calls[2]?.args, ["block", "close", "-s", "session:s", "block:new"]);
-  assert.equal(owned.hasBlock(asBlock("block:new")), false);
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test("keep_open and a timeout do not close the block", async () => {
-  const { owned, dir } = tempOwnership();
-  const calls: Call[] = [];
-  const rex = {
-    async exec(args: string[]): Promise<ExecResult> {
-      calls.push({ method: "exec", args });
-      const command = args.slice(args.indexOf("--") + 1);
-      const timedOut = command[0] === "sleep";
-      const id = timedOut ? "block:hung" : "block:stay";
-      return {
-        code: timedOut ? null : 0,
-        stdout: JSON.stringify({ block_ids: [id], window_id: "window:stay" }),
-        stderr: "",
-        timedOut,
-      };
-    },
-    async run(args: string[]): Promise<string> {
-      calls.push({ method: "run", args });
-      return "partial\n";
-    },
-    async json(args: string[]) {
-      calls.push({ method: "json", args });
-      return { block_ids: ["block:bg"] };
-    },
-  };
-  const kept = (await runTool().handler(
-    { command: ["make"], wait_seconds: 10, keep_open: true },
-    handlerCtx(rex, owned),
-  )) as { closed: boolean; output: string };
-  assert.equal(kept.closed, false);
-  assert.equal(kept.output, "partial\n");
-  assert.equal(calls.some((c) => c.args[0] === "block"), false);
-
-  calls.length = 0;
-  const hung = (await runTool().handler(
-    { command: ["sleep", "30"], wait_seconds: 1 },
-    handlerCtx(rex, owned),
-  )) as { closed: boolean; wait: { timed_out: boolean } };
-  assert.equal(hung.wait.timed_out, true);
-  assert.equal(hung.closed, false);
-  assert.equal(calls.some((c) => c.args[0] === "block"), false);
-  assert.equal(owned.hasBlock(asBlock("block:hung")), true);
-
-  calls.length = 0;
-  const background = (await runTool().handler({ command: ["npm", "start"] }, handlerCtx(rex, owned))) as { closed: boolean };
-  assert.equal(background.closed, false);
-  assert.equal(calls[0]?.method, "json");
-  assert.equal(calls[0]?.args.includes("--wait"), false);
-  assert.equal(calls[0]?.args.includes("--keep-open"), false);
-  assert.equal(owned.hasBlock(asBlock("block:bg")), true);
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test("a split close does not close the window", async () => {
-  const { owned, dir } = tempOwnership();
-  const calls: Call[] = [];
-  const rex = {
-    async exec(): Promise<ExecResult> {
-      return { code: 0, stdout: JSON.stringify({ block_ids: ["block:split"], window_id: "window:anchor" }), stderr: "", timedOut: false };
-    },
-    async run(args: string[]): Promise<string> {
-      calls.push({ method: "run", args });
-      return "";
-    },
-    async json() {
-      return null;
-    },
-  };
-  await runTool().handler(
-    { command: ["true"], wait_seconds: 5, split: "right" },
-    handlerCtx(rex, owned, "block:anchor"),
-  );
-  assert.deepEqual(
-    calls.map((c) => c.args[0]),
-    ["capture", "block"],
-  );
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test("a new window is not closed while another block is still in it", async () => {
-  const { owned, dir } = tempOwnership();
-  const calls: Call[] = [];
-  const rex = {
-    async exec(): Promise<ExecResult> {
-      return { code: 0, stdout: JSON.stringify({ block_ids: ["block:new"], window_id: "window:shared" }), stderr: "", timedOut: false };
-    },
-    async run(args: string[]): Promise<string> {
-      calls.push({ method: "run", args });
-      return "";
-    },
-    async json(args: string[]) {
-      calls.push({ method: "json", args });
-      return { blocks: [{ block_id: "block:agent", window_id: "window:shared" }] };
-    },
-  };
-  const result = (await runTool().handler({ command: ["true"], wait_seconds: 5 }, handlerCtx(rex, owned))) as { closed: boolean };
-  assert.equal(result.closed, true);
-  assert.equal(calls.some((c) => c.args[0] === "window"), false);
-  rmSync(dir, { recursive: true, force: true });
-});
-
 test("mainClose refuses when it is not inside a block", async () => {
   const dir = mkdtempSync(join(tmpdir(), "rex-mcp-cli-"));
   const configPath = join(dir, "config.json");
@@ -506,6 +324,9 @@ test("the close subcommand is wired and help does not touch Rex", () => {
   assert.equal(help.status, 0);
   assert.match(help.stdout, /wispy-fjord/);
   assert.match(CLOSE_HELP, /claude-rc/);
+  const cleanupHelp = spawnSync(process.execPath, [join(ROOT, "dist/stdio.js"), "cleanup", "--help"], { encoding: "utf8" });
+  assert.equal(cleanupHelp.status, 0);
+  assert.match(cleanupHelp.stdout, /--dry-run/);
   const unknown = spawnSync(process.execPath, [join(ROOT, "dist/stdio.js"), "sweep"], { encoding: "utf8" });
   assert.equal(unknown.status, 2);
   assert.match(unknown.stderr, /unknown command/);
