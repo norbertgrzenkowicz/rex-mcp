@@ -1,11 +1,10 @@
 import { z, type ZodRawShape } from "zod";
 import type { Config } from "./config.js";
 import type { EventLog } from "./events.js";
-import { effectiveProtectedLabels } from "./close.js";
 import { parseBlockId, parseSessionId, type BlockId, type SessionId } from "./ids.js";
 import { classifyBlockMethod, classifyMethod } from "./methods.js";
 import type { Ownership } from "./ownership.js";
-import type { Access, Caller, Rule, SessionRef } from "./policy.js";
+import { effectiveProtectedLabels, type Access, type Rule, type SessionRef } from "./policy.js";
 import { RexError, type RexCli } from "./rex.js";
 
 export interface Core {
@@ -21,9 +20,8 @@ export interface Target {
 }
 
 export interface Ctx extends Core {
-  caller: Caller;
   target: Target;
-  authorize(rule: Rule, sessions: readonly SessionRef[], method?: string): void;
+  authorize(rule: Rule, sessions: readonly SessionRef[], method?: string, block?: BlockId): void;
 }
 
 export interface Tool<S extends ZodRawShape = ZodRawShape> {
@@ -237,6 +235,7 @@ export const tools: Tool[] = [
           allowClientActions,
           server: server ?? "local",
           protectedSessionLabels: effectiveProtectedLabels(ctx.config.protectedSessionLabels),
+          warnings: ctx.config.warnings,
         },
       };
     },
@@ -425,7 +424,7 @@ export const tools: Tool[] = [
   tool({
     name: "rex_session_kill",
     description: "Kill a session (rex kill) and drop it from the owned set.",
-    access: "write-session",
+    access: "kill-session",
     input: { session },
     async handler(_, ctx) {
       const id = requireSession(ctx);
@@ -438,7 +437,7 @@ export const tools: Tool[] = [
     name: "rex_block_close",
     description:
       "Close a block and end its program (rex block close). Rex closes the window too when that was its last block. Never closes a block for being idle, and never closes any other block.",
-    access: "write-session",
+    access: "close-block",
     input: { session: session.optional(), block },
     async handler(_, ctx) {
       await ctx.rex.run(["block", "close", "-s", requireSession(ctx), requireBlock(ctx)]);
@@ -531,7 +530,9 @@ export const tools: Tool[] = [
       const rule = classifyMethod(method, args, ctx.config.unblockMethods);
       const sessions = [...(ctx.target.session ? [ctx.target.session] : [])];
       if (typeof args?.session_id === "string") sessions.push(await resolveSession(ctx.rex, args.session_id));
-      ctx.authorize(rule, sessions, method);
+      const blockId =
+        typeof args?.block_id === "string" && args.block_id.startsWith("block:") ? parseBlockId(args.block_id) : undefined;
+      ctx.authorize(rule, sessions, method, blockId);
       const result = await ctx.rex.json<{ session_id?: string } | null>(
         ["api", "call", ...(ctx.target.session ? ["-s", ctx.target.session.id] : []), method, "-"],
         { stdin: JSON.stringify(args ?? {}) },

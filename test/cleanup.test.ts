@@ -7,17 +7,18 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   CLOSE_HELP,
-  decideClose,
-  effectiveProtectedLabels,
   executeClose,
   isClaudeRcTmux,
   isClaudeRemoteControl,
   mainClose,
+  preflightClose,
   type RexReadWrite,
 } from "../src/close.ts";
 import { loadConfig } from "../src/config.ts";
 import type { BlockId, SessionId } from "../src/ids.ts";
+import type { OwnershipSnapshot } from "../src/ownership.ts";
 import { Ownership } from "../src/ownership.ts";
+import { decide, effectiveProtectedLabels } from "../src/policy.ts";
 import { RexCli, type ExecResult } from "../src/rex.ts";
 import { parseRunCreated, rexRunArgs, tools, type Ctx, type RunCreated } from "../src/tools.ts";
 
@@ -25,15 +26,23 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const asSession = (id: string) => id as SessionId;
 const asBlock = (id: string) => id as BlockId;
 
-const baseDecision = {
-  sessionId: "session:owned",
-  blockId: "block:mine",
-  sessionLabel: "work",
-  sessionFound: true,
-  owned: true,
-  blockRecorded: false,
-  protectedLabels: effectiveProtectedLabels([]),
-  ancestry: [] as string[],
+function ownedSnapshot(sessions: string[], blocks: { id: string; session: string }[] = []): OwnershipSnapshot {
+  return {
+    sessions: new Map(sessions.map((id) => [asSession(id), { id: asSession(id), createdAt: 1 }])),
+    blocks: new Map(
+      blocks.map((b) => [
+        asBlock(b.id),
+        { id: asBlock(b.id), session: asSession(b.session), reapable: false, createdAt: 1 },
+      ]),
+    ),
+  };
+}
+
+const basePolicyConfig = {
+  writeAllowlist: [] as string[],
+  allowLua: false,
+  allowClientActions: false,
+  protectedSessionLabels: effectiveProtectedLabels([]),
 };
 
 test("protected labels always include wispy-fjord", () => {
@@ -53,37 +62,72 @@ test("claude remote-control and claude-rc detection", () => {
   assert.equal(isClaudeRcTmux("tmux\0new-session\0-s\0work"), false);
 });
 
-test("decideClose refuses protected contexts before ownership would allow them", () => {
-  const remote = decideClose({
-    ...baseDecision,
+test("preflightClose refuses protected contexts and unverified tmux", () => {
+  const base = {
+    sessionId: "session:owned",
+    blockId: "block:mine",
+    tmuxSession: undefined as string | null | undefined,
+    ancestry: [] as string[],
+  };
+  const remote = preflightClose({
+    ...base,
     ancestry: ["node\0dist/stdio.js\0close", "claude\0--remote-control"],
   });
-  assert.equal(remote.allow, false);
-  if (!remote.allow) assert.equal(remote.rule, "protected-remote-control");
+  assert.equal(remote?.rule, "protected-remote-control");
 
-  const tmux = decideClose({ ...baseDecision, tmuxSession: "claude-rc" });
-  assert.equal(tmux.allow, false);
-  if (!tmux.allow) assert.equal(tmux.rule, "protected-tmux");
+  const tmux = preflightClose({ ...base, tmuxSession: "claude-rc" });
+  assert.equal(tmux?.rule, "protected-tmux");
 
-  const named = decideClose({
-    ...baseDecision,
-    sessionLabel: "wispy-fjord",
-    owned: true,
-    blockRecorded: true,
+  const unverified = preflightClose({ ...base, tmuxSession: null });
+  assert.equal(unverified?.rule, "protected-tmux-unverified");
+
+  const outside = preflightClose({ ...base, sessionId: undefined, blockId: undefined });
+  assert.equal(outside?.rule, "not-inside-rex");
+
+  assert.equal(preflightClose({ ...base, tmuxSession: "work" }), undefined);
+});
+
+test("decide close-block refuses protected sessions and foreign blocks", () => {
+  const owned = ownedSnapshot(["session:owned"], [{ id: "block:mine", session: "session:owned" }]);
+  const config = { ...basePolicyConfig, writeAllowlist: ["session:allow"] };
+
+  const allowedOwned = decide({
+    rule: "close-block",
+    sessions: [{ id: asSession("session:owned"), label: "work" }],
+    block: asBlock("block:mine"),
+    owned,
+    config,
   });
-  assert.equal(named.allow, false);
-  if (!named.allow) assert.equal(named.rule, "protected-session");
+  assert.equal(allowedOwned.allowed, true);
 
-  const outside = decideClose({ ...baseDecision, sessionId: undefined, blockId: undefined, sessionFound: false });
-  assert.equal(outside.allow, false);
-  if (!outside.allow) assert.equal(outside.rule, "not-inside-rex");
+  const allowedRecorded = decide({
+    rule: "close-block",
+    sessions: [{ id: asSession("session:allow"), label: "daily" }],
+    block: asBlock("block:mine"),
+    owned: ownedSnapshot([], [{ id: "block:mine", session: "session:allow" }]),
+    config,
+  });
+  assert.equal(allowedRecorded.allowed, true);
 
-  const foreign = decideClose({ ...baseDecision, owned: false, blockRecorded: false });
-  assert.equal(foreign.allow, false);
-  if (!foreign.allow) assert.equal(foreign.rule, "not-owned");
+  const protectedNamed = decide({
+    rule: "close-block",
+    sessions: [{ id: asSession("session:fjord"), label: "wispy-fjord" }],
+    block: asBlock("block:mine"),
+    owned: ownedSnapshot(["session:fjord"], [{ id: "block:mine", session: "session:fjord" }]),
+    config,
+  });
+  assert.equal(protectedNamed.allowed, false);
+  if (!protectedNamed.allowed) assert.equal(protectedNamed.rule, "protected-session");
 
-  assert.equal(decideClose(baseDecision).allow, true);
-  assert.equal(decideClose({ ...baseDecision, owned: false, blockRecorded: true }).allow, true);
+  const foreign = decide({
+    rule: "close-block",
+    sessions: [{ id: asSession("session:allow"), label: "daily" }],
+    block: asBlock("block:mine"),
+    owned,
+    config,
+  });
+  assert.equal(foreign.allowed, false);
+  if (!foreign.allowed) assert.equal(foreign.rule, "not-owned");
 });
 
 function tempOwnership(): { owned: Ownership; dir: string } {
@@ -293,10 +337,12 @@ function handlerCtx(rex: unknown, owned: Ownership, block?: string): Ctx {
       stateFile: join(tmpdir(), "unused-owned.json"),
       rexPath: "rex",
       protectedSessionLabels: [],
+      janitorIntervalMs: 60_000,
+      reapGraceMs: 30_000,
+      warnings: [],
     },
     owned,
     events: {} as Ctx["events"],
-    caller: { kind: "stdio" },
     target: { session: { id: asSession("session:s"), label: "work" }, ...(block ? { block: asBlock(block) } : {}) },
     authorize() {},
   };

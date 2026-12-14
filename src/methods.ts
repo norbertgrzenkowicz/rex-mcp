@@ -58,6 +58,8 @@ export function classifyMethod(method: string, args: unknown, unblock: readonly 
   if (READ.has(method)) return "read";
   if (method === "session.create") return "create";
   if (method === "client.perform") return "client";
+  if (method === "session.destroy" || method === "session.close_window") return "kill-session";
+  if (method === "block.close") return "close-block";
   if (method === "block.method") {
     const name = (args as { method?: unknown } | undefined)?.method;
     if (typeof name === "string" && READ_BLOCK_METHODS.has(name)) return "read";
@@ -65,4 +67,4 @@ export function classifyMethod(method: string, args: unknown, unblock: readonly 
   return "write-session";
 }
 
-export const classifyBlockMethod = (name: string): Rule => (READ_BLOCK_METHODS.has(name) ? "read" : "write-session");
+export const classifyBlockMethod = (name: string): Rule => classifyMethod("block.method", { method: name }, []);

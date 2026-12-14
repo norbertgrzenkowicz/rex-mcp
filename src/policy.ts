@@ -1,25 +1,43 @@
 import type { Config } from "./config.js";
-import type { SessionId } from "./ids.js";
+import type { BlockId, SessionId } from "./ids.js";
+import type { OwnershipSnapshot } from "./ownership.js";
 
-export type Access = "read" | "write-session" | "create" | "client" | "lua";
-export type Rule = Access | "blocked" | "unblocked";
+/** Always refused, even if the label is removed from config or the session is owned. */
+export const HARD_PROTECTED_LABELS = ["wispy-fjord"] as const;
+export const PROTECTED_TMUX_SESSION = "claude-rc";
 
-export type Caller = { kind: "stdio" } | { kind: "http"; principal: string };
-
-export interface SessionRef {
-  id: SessionId;
-  label: string;
+export function effectiveProtectedLabels(extra: readonly string[]): string[] {
+  const labels = new Set<string>(HARD_PROTECTED_LABELS.map((l) => l.toLowerCase()));
+  for (const label of extra) labels.add(label.toLowerCase());
+  return [...labels];
 }
 
-export type Decision = { allowed: true } | { allowed: false; rule: string; reason: string };
+export type Access =
+  | "read"
+  | "create"
+  | "write-session"
+  | "close-block"
+  | "kill-session"
+  | "client"
+  | "lua";
+export type Rule = Access | "blocked" | "unblocked";
+
+export interface SessionRef {
+  readonly id: SessionId;
+  readonly label: string;
+}
+
+export type Decision =
+  | { readonly allowed: true }
+  | { readonly allowed: false; readonly rule: string; readonly reason: string };
 
 export interface PolicyInput {
-  caller: Caller;
-  rule: Rule;
-  sessions: readonly SessionRef[];
-  owned: ReadonlySet<SessionId>;
-  config: Pick<Config, "writeAllowlist" | "allowLua" | "allowClientActions">;
-  method?: string;
+  readonly rule: Rule;
+  readonly sessions: readonly SessionRef[];
+  readonly block?: BlockId;
+  readonly owned: OwnershipSnapshot;
+  readonly config: Pick<Config, "writeAllowlist" | "allowLua" | "allowClientActions" | "protectedSessionLabels">;
+  readonly method?: string;
 }
 
 const ALLOW: Decision = { allowed: true };
@@ -43,18 +61,55 @@ export function decide(input: PolicyInput): Decision {
         : { allowed: false, rule: "client", reason: "client actions need allowClientActions" };
     case "lua":
       return config.allowLua ? ALLOW : { allowed: false, rule: "lua", reason: "Lua needs allowLua" };
-    case "write-session": {
+    case "write-session":
+    case "close-block":
+    case "kill-session": {
       if (sessions.length === 0) {
-        return { allowed: false, rule: "write-session", reason: "a write must name a target session" };
+        return { allowed: false, rule, reason: "a write must name a target session" };
       }
-      const denied = sessions.find(
-        (s) => !owned.has(s.id) && !config.writeAllowlist.includes(s.id) && !config.writeAllowlist.includes(s.label),
-      );
+      const protectedLabels = effectiveProtectedLabels(config.protectedSessionLabels);
+      const protectedSession = sessions.find((s) => protectedLabels.includes(s.label.toLowerCase()));
+      if (protectedSession) {
+        return {
+          allowed: false,
+          rule: "protected-session",
+          reason: `session ${protectedSession.label || protectedSession.id} (${protectedSession.id}) is protected and cannot be modified by rex-mcp`,
+        };
+      }
+      if (rule === "write-session") {
+        const denied = sessions.find(
+          (s) =>
+            !owned.sessions.has(s.id) &&
+            !config.writeAllowlist.some((e) => e !== "*" && (e === s.id || e === s.label)),
+        );
+        return denied
+          ? {
+              allowed: false,
+              rule: "write-session",
+              reason: `session ${denied.label} (${denied.id}) is neither owned by rex-mcp nor in writeAllowlist`,
+            }
+          : ALLOW;
+      }
+      if (rule === "close-block") {
+        const denied = sessions.find(
+          (s) =>
+            !owned.sessions.has(s.id) &&
+            !(input.block !== undefined && owned.blocks.get(input.block)?.session === s.id),
+        );
+        return denied
+          ? {
+              allowed: false,
+              rule: "not-owned",
+              reason: `session ${denied.label} (${denied.id}) is neither owned by rex-mcp nor the owner of block ${input.block ?? "(none)"}`,
+            }
+          : ALLOW;
+      }
+      const denied = sessions.find((s) => !owned.sessions.has(s.id));
       return denied
         ? {
             allowed: false,
-            rule: "write-session",
-            reason: `session ${denied.label} (${denied.id}) is neither owned by rex-mcp nor in writeAllowlist`,
+            rule: "not-owned",
+            reason: `session ${denied.label} (${denied.id}) is not owned by rex-mcp; allowlisted sessions are never destroyed`,
           }
         : ALLOW;
     }

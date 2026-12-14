@@ -3,11 +3,13 @@ import { readFileSync } from "node:fs";
 import { loadConfig } from "./config.js";
 import { parseBlockId, parseSessionId, type BlockId, type SessionId } from "./ids.js";
 import { Ownership } from "./ownership.js";
+import {
+  HARD_PROTECTED_LABELS,
+  PROTECTED_TMUX_SESSION,
+  decide,
+  effectiveProtectedLabels,
+} from "./policy.js";
 import { RexCli } from "./rex.js";
-
-/** Always refused, even if the label is removed from config or the session is owned. */
-export const HARD_PROTECTED_LABELS = ["wispy-fjord"] as const;
-export const PROTECTED_TMUX_SESSION = "claude-rc";
 
 export const CLOSE_HELP = `rex-mcp close
 
@@ -29,12 +31,6 @@ Idle blocks are never closed. Run this when the program itself is finished
 (a Claude Code SessionEnd hook is the usual place). Exit 0 on success, 2 when
 refused.
 `;
-
-export function effectiveProtectedLabels(extra: readonly string[]): string[] {
-  const labels = new Set<string>(HARD_PROTECTED_LABELS.map((l) => l.toLowerCase()));
-  for (const label of extra) labels.add(label.toLowerCase());
-  return [...labels];
-}
 
 export function splitCmd(cmdline: string): string[] {
   if (cmdline.includes("\0")) return cmdline.split("\0").filter(Boolean);
@@ -98,13 +94,15 @@ export function readAncestry(pid = process.pid): string[] {
   return out;
 }
 
+export type CloseRefusal = { allow: false; rule: string; reason: string };
+
 /** Refusals that can be decided with no Rex call and no ownership lookup. */
 export function preflightClose(input: {
   sessionId?: string;
   blockId?: string;
-  tmuxSession?: string;
+  tmuxSession?: string | null;
   ancestry: readonly string[];
-}): Extract<CloseDecision, { allow: false }> | undefined {
+}): CloseRefusal | undefined {
   if (ancestryHasRemoteControl(input.ancestry)) {
     return {
       allow: false,
@@ -119,6 +117,13 @@ export function preflightClose(input: {
       reason: `tmux session ${PROTECTED_TMUX_SESSION} is protected; rex-mcp will not close anything under it`,
     };
   }
+  if (input.tmuxSession === null) {
+    return {
+      allow: false,
+      rule: "protected-tmux-unverified",
+      reason: "TMUX is set but the tmux session name could not be verified; refusing to close",
+    };
+  }
   if (!input.sessionId?.startsWith("session:") || !input.blockId?.startsWith("block:")) {
     return {
       allow: false,
@@ -129,62 +134,19 @@ export function preflightClose(input: {
   return undefined;
 }
 
-export function readTmuxSession(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function readTmuxSession(env: NodeJS.ProcessEnv = process.env): string | null | undefined {
   if (!env.TMUX && !env.TMUX_PANE) return undefined;
   try {
-    return execFileSync("tmux", ["display-message", "-p", "#S"], {
+    const name = execFileSync("tmux", ["display-message", "-p", "#S"], {
       env,
       encoding: "utf8",
       timeout: 2_000,
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
+    return name === "" ? null : name;
   } catch {
-    return undefined;
+    return null;
   }
-}
-
-export interface CloseDecisionInput {
-  sessionId?: string;
-  blockId?: string;
-  sessionLabel?: string;
-  sessionFound: boolean;
-  owned: boolean;
-  blockRecorded: boolean;
-  protectedLabels: readonly string[];
-  tmuxSession?: string;
-  ancestry: readonly string[];
-}
-
-export type CloseDecision =
-  | { allow: true }
-  | { allow: false; rule: string; reason: string };
-
-export function decideClose(input: CloseDecisionInput): CloseDecision {
-  const early = preflightClose(input);
-  if (early) return early;
-  if (!input.sessionFound) {
-    return {
-      allow: false,
-      rule: "session-not-found",
-      reason: `session ${input.sessionId} is not on this Rex server`,
-    };
-  }
-  const label = input.sessionLabel ?? "";
-  if (input.protectedLabels.includes(label.toLowerCase())) {
-    return {
-      allow: false,
-      rule: "protected-session",
-      reason: `session ${label || input.sessionId} is protected and is never closed by rex-mcp`,
-    };
-  }
-  if (!input.owned && !input.blockRecorded) {
-    return {
-      allow: false,
-      rule: "not-owned",
-      reason: `session ${label} (${input.sessionId}) is not owned by rex-mcp and block ${input.blockId} was not created by it`,
-    };
-  }
-  return { allow: true };
 }
 
 interface ListedSession {
@@ -217,7 +179,7 @@ export interface ExecuteCloseInput {
   owned: Ownership;
   protectedLabels: readonly string[];
   ancestry: readonly string[];
-  tmuxSession?: string;
+  tmuxSession?: string | null;
 }
 
 export async function executeClose(input: ExecuteCloseInput): Promise<CloseResult> {
@@ -233,72 +195,89 @@ export async function executeClose(input: ExecuteCloseInput): Promise<CloseResul
 
   const { sessions } = await input.rex.json<{ sessions: ListedSession[] }>(["ls", "--json"]);
   const session = sessions.find((s) => s.session_id === sessionId);
-  const owned = session ? input.owned.has(parseSessionId(session.session_id)) : false;
-  let blockRecorded = false;
-  if (blockId?.startsWith("block:")) {
-    try {
-      blockRecorded = input.owned.hasBlock(parseBlockId(blockId));
-    } catch {
-      blockRecorded = false;
-    }
+  if (!session) {
+    return {
+      closed: false,
+      rule: "session-not-found",
+      reason: `session ${sessionId} is not on this Rex server`,
+    };
   }
-  const decision = decideClose({
-    sessionId,
-    blockId,
-    sessionLabel: session?.label,
-    sessionFound: Boolean(session),
-    owned,
-    blockRecorded,
-    protectedLabels: input.protectedLabels,
-    tmuxSession: input.tmuxSession,
-    ancestry: input.ancestry,
+  const parsedSession = parseSessionId(session.session_id);
+  const parsedBlock = parseBlockId(blockId);
+  const ownedSnapshot = input.owned.snapshot();
+  const owned = ownedSnapshot.sessions.has(parsedSession);
+  const decision = decide({
+    rule: "close-block",
+    sessions: [{ id: parsedSession, label: session.label }],
+    block: parsedBlock,
+    owned: ownedSnapshot,
+    config: {
+      writeAllowlist: [],
+      allowLua: false,
+      allowClientActions: false,
+      protectedSessionLabels: [...input.protectedLabels],
+    },
   });
-  if (!decision.allow) return { closed: false, rule: decision.rule, reason: decision.reason };
+  if (!decision.allowed) return { closed: false, rule: decision.rule, reason: decision.reason };
 
   const sid = sessionId as SessionId;
   const bid = blockId as BlockId;
   const { blocks } = await input.rex.json<{ blocks: ListedBlock[] }>(["block", "ls", "-s", sid, "--json"]);
   const present = blocks.some((b) => b.block_id === bid);
   if (!present) {
-    input.owned.removeBlock(parseBlockId(bid));
+    input.owned.removeBlock(parsedBlock);
     return { closed: true, session: sid, block: bid, session_killed: false, already_gone: true };
   }
   const onlyThisBlock = blocks.length === 1 && blocks[0]?.block_id === bid;
-  const parsedSession = parseSessionId(sid);
-  const parsedBlock = parseBlockId(bid);
   // Update ownership before the Rex call. Closing the block this process is
   // running in can SIGHUP it before the call returns.
   if (owned && onlyThisBlock) {
-    const recorded = input.owned.listBlocks().filter((b) => b.session === parsedSession);
-    input.owned.remove(parsedSession);
+    const sessionRecord = ownedSnapshot.sessions.get(parsedSession);
+    const removed = input.owned.remove(parsedSession);
     try {
       await input.rex.run(["kill", sid]);
     } catch (err) {
-      input.owned.add(parsedSession);
-      for (const block of recorded) input.owned.addBlock(block.id, block.session);
+      input.owned.add(parsedSession, sessionRecord?.createdAt);
+      for (const block of removed) {
+        input.owned.addBlock(block.id, block.session, { reapable: block.reapable, createdAt: block.createdAt });
+      }
       throw err;
     }
     return { closed: true, session: sid, block: bid, session_killed: true };
   }
-  input.owned.removeBlock(parsedBlock);
+  const removedBlock = input.owned.removeBlock(parsedBlock);
   try {
     await input.rex.run(["block", "close", "-s", sid, bid]);
   } catch (err) {
-    input.owned.addBlock(parsedBlock, parsedSession);
+    if (removedBlock) {
+      input.owned.addBlock(removedBlock.id, removedBlock.session, {
+        reapable: removedBlock.reapable,
+        createdAt: removedBlock.createdAt,
+      });
+    }
     throw err;
   }
   return { closed: true, session: sid, block: bid, session_killed: false };
 }
 
 export async function mainClose(env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  const sessionId = env.REX_SESSION;
+  const blockId = env.REX_BLOCK;
+  const tmuxSession = readTmuxSession(env);
+  const ancestry = readAncestry();
+  const early = preflightClose({ sessionId, blockId, tmuxSession, ancestry });
+  if (early) {
+    console.error(`rex-mcp close: refused by rule ${early.rule}: ${early.reason}`);
+    return 2;
+  }
   const config = loadConfig(env);
   const result = await executeClose({
     env,
     rex: new RexCli(config.rexPath, config.server),
     owned: new Ownership(config.stateFile),
     protectedLabels: effectiveProtectedLabels(config.protectedSessionLabels),
-    ancestry: readAncestry(),
-    tmuxSession: readTmuxSession(env),
+    ancestry,
+    tmuxSession,
   });
   if (!result.closed) {
     console.error(`rex-mcp close: refused by rule ${result.rule}: ${result.reason}`);

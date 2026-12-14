@@ -28,6 +28,7 @@ if (command !== undefined) {
 }
 
 const config = loadConfig();
+for (const w of config.warnings) console.error(`rex-mcp: warning: ${w}`);
 const rex = new RexCli(config.rexPath, config.server);
 const events = new EventLog(rex);
 const core = { rex, config, owned: new Ownership(config.stateFile), events };
@@ -43,4 +44,4 @@ process.stdin.on("end", shutdown);
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 
-await buildServer(core, { kind: "stdio" }).connect(transport);
+await buildServer(core).connect(transport);
