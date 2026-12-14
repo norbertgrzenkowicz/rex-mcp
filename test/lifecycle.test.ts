@@ -1009,21 +1009,20 @@ test("sweep kills an owned empty session only after reapGraceMs and never a prot
   );
 
   const first = await lifecycle.sweep({ now });
-  assert.deepEqual(first.killedSessions, [asSession("session:old")]);
-  assert.deepEqual(killed, ["session:old"]);
-  assert.equal(owned.has(asSession("session:old")), false);
-  assert.equal(owned.has(asSession("session:fresh")), true);
-  assert.equal(owned.has(asSession("session:fjord")), true);
+  assert.deepEqual(first.killedSessions, []);
+  assert.deepEqual(killed, []);
+  assert.ok(first.skipped.some((s) => s.id === "session:old" && s.reason === "grace"));
   assert.ok(first.skipped.some((s) => s.id === "session:fresh" && s.reason === "grace"));
   assert.ok(first.skipped.some((s) => s.id === "session:fjord" && s.reason === "protected"));
 
   const stillGrace = await lifecycle.sweep({ now: now + grace - 2_000 });
   assert.deepEqual(stillGrace.killedSessions, []);
-  assert.equal(owned.has(asSession("session:fresh")), true);
+  assert.equal(owned.has(asSession("session:old")), true);
 
   const later = await lifecycle.sweep({ now: now + grace });
-  assert.deepEqual(later.killedSessions, [asSession("session:fresh")]);
-  assert.deepEqual(killed, ["session:old", "session:fresh"]);
+  assert.deepEqual(later.killedSessions.slice().sort(), [asSession("session:fresh"), asSession("session:old")]);
+  assert.deepEqual(killed.slice().sort(), ["session:fresh", "session:old"]);
+  assert.equal(owned.has(asSession("session:old")), false);
   assert.equal(owned.has(asSession("session:fresh")), false);
   assert.equal(owned.has(asSession("session:fjord")), true);
 });
@@ -1281,4 +1280,96 @@ test("one-shot sweep without events reaps exited blocks past createdAt grace and
   assert.equal(owned.hasBlock(asBlock("block:old")), false);
   assert.equal(owned.hasBlock(asBlock("block:fresh")), true);
   assert.deepEqual(report.skipped, [{ id: "block:fresh", reason: "grace" }]);
+});
+
+test("sweep skips exited block held by a live holderPid and reaps when holder is dead", async (t) => {
+  const owned = tempOwnership(t);
+  const now = 200_000;
+  owned.add(asSession("session:s"), now - 60_000);
+  owned.addBlock(asBlock("block:held"), asSession("session:s"), {
+    reapable: true,
+    createdAt: now - 50_000,
+    holderPid: process.pid,
+  });
+  const planHeld = planSweep({
+    owned: owned.snapshot(),
+    liveSessions: new Map([[asSession("session:s"), { id: asSession("session:s"), label: "work" }]]),
+    liveBlocksBySession: new Map([
+      [
+        asSession("session:s"),
+        new Map([[asBlock("block:held"), { id: asBlock("block:held"), session: asSession("session:s"), exited: true }]]),
+      ],
+    ]),
+    exitedSince: new Map([[asBlock("block:held"), now - 50_000]]),
+    inFlight: new Set(),
+    isPidAlive: () => true,
+    config: { protectedSessionLabels: [], reapGraceMs: 30_000 },
+    now,
+  });
+  assert.deepEqual(planHeld.closeBlocks, []);
+  assert.deepEqual(planHeld.skipped, [{ id: "block:held", reason: "in-flight" }]);
+
+  const planDeadHolder = planSweep({
+    owned: owned.snapshot(),
+    liveSessions: new Map([[asSession("session:s"), { id: asSession("session:s"), label: "work" }]]),
+    liveBlocksBySession: new Map([
+      [
+        asSession("session:s"),
+        new Map([[asBlock("block:held"), { id: asBlock("block:held"), session: asSession("session:s"), exited: true }]]),
+      ],
+    ]),
+    exitedSince: new Map([[asBlock("block:held"), now - 50_000]]),
+    inFlight: new Set(),
+    isPidAlive: () => false,
+    config: { protectedSessionLabels: [], reapGraceMs: 30_000 },
+    now,
+  });
+  assert.deepEqual(planDeadHolder.closeBlocks, [{ session: asSession("session:s"), block: asBlock("block:held") }]);
+});
+
+test("sweep re-checks block list before killing an empty session", async (t) => {
+  const owned = tempOwnership(t);
+  const now = 300_000;
+  owned.add(asSession("session:s"), now - 60_000);
+  let lsCount = 0;
+  const killed: string[] = [];
+  const rex = new FakeRex({
+    json(args) {
+      if (args[0] === "ls") return { sessions: [{ session_id: "session:s", label: "work" }] };
+      if (args[0] === "block" && args[1] === "ls") {
+        lsCount++;
+        return lsCount === 1 ? { blocks: [] } : { blocks: [{ block_id: "block:appeared" }] };
+      }
+      return {};
+    },
+    run(args) {
+      if (args[0] === "kill") killed.push(args[1]!);
+      return "";
+    },
+  });
+  const lifecycle = new Lifecycle({ rex: rex.asRex(), owned, config: makeConfig({ reapGraceMs: 30_000 }) });
+  const report = await lifecycle.sweep({ now });
+  assert.deepEqual(report.killedSessions, []);
+  assert.deepEqual(killed, []);
+  assert.equal(owned.has(asSession("session:s")), true);
+});
+
+test("waitMatch returns timed_out when capture times out at deadline and closeBlock handles space 'not found'", async (t) => {
+  const owned = tempOwnership(t);
+  owned.addBlock(asBlock("block:b"), asSession("session:s"), { reapable: true });
+  const { lifecycle } = makeLifecycle(owned, {
+    async exec() {
+      await new Promise((r) => setTimeout(r, 30));
+      return { code: null, stdout: "", stderr: "timed out", timedOut: true };
+    },
+    run() {
+      throw new RexError(["block", "close"], 1, "block block:b not found", "");
+    },
+  });
+  const wait = await lifecycle.waitMatch(asSession("session:s"), asBlock("block:b"), /never/, 0.01);
+  assert.deepEqual(wait, { done: false, timed_out: true });
+
+  const closed = await lifecycle.closeBlock(asSession("session:s"), asBlock("block:b"));
+  assert.deepEqual(closed, { closed: true, already_gone: true });
+  assert.equal(owned.hasBlock(asBlock("block:b")), false);
 });

@@ -257,10 +257,16 @@ test("decide refuses protected labels on every write, close, and kill even when 
     { label: "SCRATCH", protectedSessionLabels: ["Scratch"] },
   ];
   for (const { label, protectedSessionLabels } of cases) {
-    const config = { ...baseConfig, protectedSessionLabels, writeAllowlist: ["session:target", label] };
+    const config = {
+      ...baseConfig,
+      allowLua: true,
+      allowClientActions: true,
+      protectedSessionLabels,
+      writeAllowlist: ["session:target", label],
+    };
     const owned = snapshot(["session:target"], [{ id: "block:mine", session: "session:target" }]);
     const sessions = [{ id: asSession("session:target"), label }];
-    for (const rule of ["write-session", "close-block", "kill-session"] as const) {
+    for (const rule of ["write-session", "close-block", "kill-session", "lua", "client", "unblocked"] as const) {
       const decision = decide({ rule: rule as Rule, sessions, block: asBlock("block:mine"), owned, config });
       assert.equal(decision.allowed, false, `${rule} must refuse ${label}`);
       if (!decision.allowed) {

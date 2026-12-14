@@ -161,7 +161,7 @@ export class EventLog {
     child.on("close", () => {
       if (this.stopped) return;
       if (this.child === child) this.child = undefined;
-      if (this.startedOnce || this.nextSeq > 1) this.gapSeq = this.nextSeq;
+      if (this.startedOnce || this.nextSeq > 1) this.gapSeq = this.nextSeq++;
       this.reconnectTimer = setTimeout(() => this.start(), this.backoffMs);
       this.reconnectTimer.unref();
       this.backoffMs = Math.min(this.backoffMs * 2, MAX_BACKOFF_MS);
@@ -242,7 +242,7 @@ export class EventLog {
       let next: number;
       if (matched > limit) next = events[events.length - 1]!.seq;
       else if (scanned > 0) next = lastSeq;
-      else if (rolledOver) next = this.nextSeq - 1;
+      else if (rolledOver || dropped) next = this.nextSeq - 1;
       else next = cursor;
       const remaining = deadline - Date.now();
       if (this.stopped) return { events: [], cursor };

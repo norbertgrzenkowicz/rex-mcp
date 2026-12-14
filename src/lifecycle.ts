@@ -137,13 +137,25 @@ export interface SweepPlanInput {
   readonly liveSessions: ReadonlyMap<SessionId, SweepSessionFact>;
   readonly liveBlocksBySession: ReadonlyMap<SessionId, ReadonlyMap<BlockId, SweepBlockFact>>;
   readonly exitedSince: ReadonlyMap<BlockId, number>;
+  readonly emptySince?: ReadonlyMap<SessionId, number>;
   readonly inFlight: ReadonlySet<BlockId>;
+  readonly isPidAlive?: (pid: number) => boolean;
   readonly config: Pick<Config, "protectedSessionLabels" | "reapGraceMs">;
   readonly now: number;
 }
 
+function defaultIsPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
 export function planSweep(input: SweepPlanInput): SweepPlan {
-  const { owned, liveSessions, liveBlocksBySession, exitedSince, inFlight, config, now } = input;
+  const { owned, liveSessions, liveBlocksBySession, exitedSince, emptySince, inFlight, config, now } = input;
+  const checkPidAlive = input.isPidAlive ?? defaultIsPidAlive;
   const closeBlocks: { session: SessionId; block: BlockId }[] = [];
   const killSessions: SessionId[] = [];
   const pruneSessions: SessionId[] = [];
@@ -170,7 +182,7 @@ export function planSweep(input: SweepPlanInput): SweepPlan {
       skipped.push({ id: block.id, reason: "not-reapable" });
       continue;
     }
-    if (inFlight.has(block.id)) {
+    if (inFlight.has(block.id) || (block.holderPid !== undefined && checkPidAlive(block.holderPid))) {
       skipped.push({ id: block.id, reason: "in-flight" });
       continue;
     }
@@ -214,7 +226,8 @@ export function planSweep(input: SweepPlanInput): SweepPlan {
       skipped.push({ id: session.id, reason: "protected" });
       continue;
     }
-    if (now - session.createdAt < config.reapGraceMs) {
+    const emptyAt = emptySince?.get(session.id) ?? session.createdAt;
+    if (now - emptyAt < config.reapGraceMs) {
       skipped.push({ id: session.id, reason: "grace" });
       continue;
     }
@@ -230,7 +243,7 @@ function errorText(err: unknown): string {
 
 function isGoneError(err: unknown): boolean {
   if (!(err instanceof RexError)) return false;
-  return /not_found|session_not_found|no such/i.test(`${err.stderr}\n${err.stdout}`);
+  return /not[_ ]found|session_not_found|no such|does not exist/i.test(`${err.stderr}\n${err.stdout}`);
 }
 
 interface LifecycleDeps {
@@ -247,6 +260,7 @@ export class Lifecycle {
   private readonly config: Config;
   private readonly inFlight = new Set<BlockId>();
   private readonly exitedSince = new Map<BlockId, number>();
+  private readonly emptySince = new Map<SessionId, number>();
   private readonly reapTimers = new Map<BlockId, ReturnType<typeof setTimeout>>();
   private janitorTimer?: ReturnType<typeof setInterval>;
   private unsubscribeEvents?: () => void;
@@ -280,7 +294,13 @@ export class Lifecycle {
       typeof created?.window_id === "string" && created.window_id.startsWith("window:")
         ? parseWindowId(created.window_id)
         : undefined;
-    for (const bid of blockIds) this.owned.addBlock(bid, session, { reapable: !req.keepOpen });
+    const holderPid = req.waitSeconds !== undefined ? process.pid : undefined;
+    for (const bid of blockIds) {
+      this.owned.addBlock(bid, session, {
+        reapable: !req.keepOpen,
+        ...(holderPid !== undefined ? { holderPid } : {}),
+      });
+    }
     if (req.waitSeconds === undefined) {
       return {
         block_ids: blockIds,
@@ -289,6 +309,7 @@ export class Lifecycle {
       };
     }
     const timeoutSeconds = req.waitSeconds;
+    const closedSet = new Set<BlockId>();
     for (const bid of blockIds) this.inFlight.add(bid);
     try {
       const wait = blockIds[0]
@@ -317,6 +338,7 @@ export class Lifecycle {
         for (const bid of blockIds) {
           try {
             await this.closeBlock(session, bid);
+            closedSet.add(bid);
           } catch (err) {
             errors.push(errorText(err));
           }
@@ -338,6 +360,7 @@ export class Lifecycle {
         for (const bid of blockIds) {
           try {
             await this.closeBlock(session, bid);
+            closedSet.add(bid);
           } catch {
             // keep the original error
           }
@@ -345,7 +368,13 @@ export class Lifecycle {
       }
       throw err;
     } finally {
-      for (const bid of blockIds) this.inFlight.delete(bid);
+      for (const bid of blockIds) {
+        this.inFlight.delete(bid);
+        if (!closedSet.has(bid) && this.owned.hasBlock(bid)) {
+          this.owned.addBlock(bid, session, { reapable: !req.keepOpen });
+          if (!req.keepOpen && this.exitedSince.has(bid)) this.scheduleReap(session, bid);
+        }
+      }
     }
   }
 
@@ -442,6 +471,9 @@ export class Lifecycle {
           });
         } catch (err) {
           if (isGoneError(err)) return { done: false, timed_out: false, closed: true };
+          if (err instanceof RexError && /timed out/i.test(err.stderr) && Date.now() >= deadline) {
+            return { done: false, timed_out: true };
+          }
           throw err;
         }
         const m = pattern.exec(text);
@@ -514,9 +546,9 @@ export class Lifecycle {
         this.owned.remove(e.session);
       } else if (e.kind === "child_exited") {
         const record = this.owned.getBlock(e.block);
-        if (!record || !record.reapable || this.inFlight.has(e.block)) return;
+        if (!record || !record.reapable) return;
         this.exitedSince.set(e.block, Date.now());
-        this.scheduleReap(e.session, e.block);
+        if (!this.inFlight.has(e.block)) this.scheduleReap(e.session, e.block);
       }
     });
     if (this.config.janitorIntervalMs > 0) {
@@ -549,12 +581,13 @@ export class Lifecycle {
 
   private async runSweep(opts?: { dryRun?: boolean; now?: number }): Promise<SweepReport> {
     const now = opts?.now ?? Date.now();
+    const observedAt = Date.now();
     const liveSessions = new Map<SessionId, SweepSessionFact>();
     const listed = await this.rex.json<{ sessions?: { session_id: string; label?: string }[] }>(["ls", "--json"]);
     for (const s of listed?.sessions ?? []) {
       if (typeof s.session_id !== "string" || !s.session_id.startsWith("session:")) continue;
       const id = parseSessionId(s.session_id);
-      liveSessions.set(id, { id, label: s.label ?? "" });
+      liveSessions.set(id, { id, label: typeof s.label === "string" ? s.label : "" });
     }
     const owned = this.owned.snapshot();
     const candidates = new Set<SessionId>();
@@ -575,7 +608,8 @@ export class Lifecycle {
         const bid = parseBlockId(b.block_id);
         let exited = false;
         const record = owned.blocks.get(bid);
-        if (record && record.reapable && !this.inFlight.has(bid) && b.creator_name === "com.superlogical.terminal") {
+        const heldByOther = record?.holderPid !== undefined && defaultIsPidAlive(record.holderPid);
+        if (record && record.reapable && !this.inFlight.has(bid) && !heldByOther && b.creator_name === "com.superlogical.terminal") {
           try {
             const proc = await this.rex.json<{ last_exit?: unknown } | null>([
               "block", "call", "-s", sid, "-b", bid, "process",
@@ -596,12 +630,18 @@ export class Lifecycle {
         });
       }
       liveBlocksBySession.set(sid, map);
+      if (map.size > 0) {
+        this.emptySince.delete(sid);
+      } else if (!this.emptySince.has(sid)) {
+        this.emptySince.set(sid, this.events ? now : (owned.sessions.get(sid)?.createdAt ?? now));
+      }
     }
     const plan = planSweep({
       owned,
       liveSessions,
       liveBlocksBySession,
       exitedSince: this.exitedSince,
+      emptySince: this.emptySince,
       inFlight: this.inFlight,
       config: this.config,
       now,
@@ -620,7 +660,7 @@ export class Lifecycle {
     } else {
       const liveBlockIdSets = new Map<SessionId, Set<BlockId>>();
       for (const [sid, map] of liveBlocksBySession) liveBlockIdSets.set(sid, new Set(map.keys()));
-      const pruned = this.owned.prune(new Set(liveSessions.keys()), liveBlockIdSets, { now });
+      const pruned = this.owned.prune(new Set(liveSessions.keys()), liveBlockIdSets, { now, observedBefore: observedAt });
       prunedSessions = pruned.sessions;
       prunedBlocks = pruned.blocks;
       for (const { session, block } of plan.closeBlocks) {
@@ -633,6 +673,11 @@ export class Lifecycle {
       }
       for (const sid of plan.killSessions) {
         try {
+          const recheck = await this.rex.json<{ blocks?: unknown[] }>(["block", "ls", "-s", sid, "--json"]);
+          if ((recheck?.blocks?.length ?? 0) > 0) {
+            this.emptySince.delete(sid);
+            continue;
+          }
           await this.killSession(sid);
           killedSessions.push(sid);
         } catch (err) {
@@ -669,6 +714,7 @@ export class Lifecycle {
     const owned = this.owned.snapshot();
     const record = owned.blocks.get(block);
     if (!record || record.session !== session || !record.reapable) return;
+    if (record.holderPid !== undefined && defaultIsPidAlive(record.holderPid)) return;
     const listed = await this.rex.json<{ sessions?: { session_id: string; label?: string }[] }>(["ls", "--json"]);
     const match = (listed?.sessions ?? []).find((s) => s.session_id === session);
     if (!match) return;
@@ -709,6 +755,7 @@ export class Lifecycle {
   }
 
   private forgetSession(session: SessionId): void {
+    this.emptySince.delete(session);
     const removed = this.owned.remove(session);
     for (const block of removed) {
       this.exitedSince.delete(block.id);

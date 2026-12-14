@@ -314,6 +314,12 @@ test("unexpected stream close marks pre-gap cursors dropped and reconnects", asy
 
     const gap = await log.poll(1, 0, {}, 10);
     assert.equal(gap.dropped, true);
+    assert.equal(gap.cursor, 2);
+
+    const noSpin = await log.poll(gap.cursor, 30, {}, 10);
+    assert.equal(noSpin.dropped, undefined);
+    assert.deepEqual(noSpin.events, []);
+    assert.equal(noSpin.cursor, 2);
 
     await waitFor(() => children.length === 2);
     const second = children[1]!;
@@ -321,9 +327,10 @@ test("unexpected stream close marks pre-gap cursors dropped and reconnects", asy
 
     const afterGap = await log.poll(1, 0, {}, 10);
     assert.equal(afterGap.dropped, true);
-    assert.deepEqual(afterGap.events.map((e) => e.seq), [2]);
+    assert.deepEqual(afterGap.events.map((e) => e.seq), [3]);
+    assert.equal(afterGap.cursor, 3);
 
-    const clean = await log.poll(2, 0, {}, 10);
+    const clean = await log.poll(3, 0, {}, 10);
     assert.equal(clean.dropped, undefined);
   } finally {
     log.stop();

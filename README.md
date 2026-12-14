@@ -172,7 +172,7 @@ node /path/to/rex-mcp/dist/stdio.js cleanup --dry-run
 
 The command prints a JSON `SweepReport`. `--dry-run` reports the planned
 closes, kills, and prunes without changing Rex or the ownership files. The
-last report appears as `last_sweep` in `rex_status`.
+server process's own last janitor sweep appears as `last_sweep` in `rex_status`.
 
 ### Closing from inside a program
 

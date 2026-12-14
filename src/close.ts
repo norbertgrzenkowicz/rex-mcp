@@ -208,7 +208,7 @@ export async function executeClose(input: ExecuteCloseInput): Promise<CloseResul
   const owned = ownedSnapshot.sessions.has(parsedSession);
   const decision = decide({
     rule: "close-block",
-    sessions: [{ id: parsedSession, label: session.label }],
+    sessions: [{ id: parsedSession, label: typeof session.label === "string" ? session.label : "" }],
     block: parsedBlock,
     owned: ownedSnapshot,
     config: {
@@ -220,22 +220,20 @@ export async function executeClose(input: ExecuteCloseInput): Promise<CloseResul
   });
   if (!decision.allowed) return { closed: false, rule: decision.rule, reason: decision.reason };
 
-  const sid = sessionId as SessionId;
-  const bid = blockId as BlockId;
-  const { blocks } = await input.rex.json<{ blocks: ListedBlock[] }>(["block", "ls", "-s", sid, "--json"]);
-  const present = blocks.some((b) => b.block_id === bid);
+  const { blocks } = await input.rex.json<{ blocks: ListedBlock[] }>(["block", "ls", "-s", parsedSession, "--json"]);
+  const present = blocks.some((b) => b.block_id === parsedBlock);
   if (!present) {
     input.owned.removeBlock(parsedBlock);
-    return { closed: true, session: sid, block: bid, session_killed: false, already_gone: true };
+    return { closed: true, session: parsedSession, block: parsedBlock, session_killed: false, already_gone: true };
   }
-  const onlyThisBlock = blocks.length === 1 && blocks[0]?.block_id === bid;
+  const onlyThisBlock = blocks.length === 1 && blocks[0]?.block_id === parsedBlock;
   // Update ownership before the Rex call. Closing the block this process is
   // running in can SIGHUP it before the call returns.
   if (owned && onlyThisBlock) {
     const sessionRecord = ownedSnapshot.sessions.get(parsedSession);
     const removed = input.owned.remove(parsedSession);
     try {
-      await input.rex.run(["kill", sid]);
+      await input.rex.run(["kill", parsedSession]);
     } catch (err) {
       input.owned.add(parsedSession, sessionRecord?.createdAt);
       for (const block of removed) {
@@ -243,11 +241,11 @@ export async function executeClose(input: ExecuteCloseInput): Promise<CloseResul
       }
       throw err;
     }
-    return { closed: true, session: sid, block: bid, session_killed: true };
+    return { closed: true, session: parsedSession, block: parsedBlock, session_killed: true };
   }
   const removedBlock = input.owned.removeBlock(parsedBlock);
   try {
-    await input.rex.run(["block", "close", "-s", sid, bid]);
+    await input.rex.run(["block", "close", "-s", parsedSession, parsedBlock]);
   } catch (err) {
     if (removedBlock) {
       input.owned.addBlock(removedBlock.id, removedBlock.session, {
@@ -257,7 +255,7 @@ export async function executeClose(input: ExecuteCloseInput): Promise<CloseResul
     }
     throw err;
   }
-  return { closed: true, session: sid, block: bid, session_killed: false };
+  return { closed: true, session: parsedSession, block: parsedBlock, session_killed: false };
 }
 
 export async function mainClose(env: NodeJS.ProcessEnv = process.env): Promise<number> {

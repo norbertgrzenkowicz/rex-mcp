@@ -44,9 +44,19 @@ const ALLOW: Decision = { allowed: true };
 
 export function decide(input: PolicyInput): Decision {
   const { rule, sessions, owned, config } = input;
+  if (rule === "read" || rule === "create") return ALLOW;
+  if (sessions.length > 0) {
+    const protectedLabels = effectiveProtectedLabels(config.protectedSessionLabels);
+    const protectedSession = sessions.find((s) => protectedLabels.includes((s.label ?? "").toLowerCase()));
+    if (protectedSession) {
+      return {
+        allowed: false,
+        rule: "protected-session",
+        reason: `session ${protectedSession.label || protectedSession.id} (${protectedSession.id}) is protected and cannot be modified by rex-mcp`,
+      };
+    }
+  }
   switch (rule) {
-    case "read":
-    case "create":
     case "unblocked":
       return ALLOW;
     case "blocked":
@@ -66,15 +76,6 @@ export function decide(input: PolicyInput): Decision {
     case "kill-session": {
       if (sessions.length === 0) {
         return { allowed: false, rule, reason: "a write must name a target session" };
-      }
-      const protectedLabels = effectiveProtectedLabels(config.protectedSessionLabels);
-      const protectedSession = sessions.find((s) => protectedLabels.includes(s.label.toLowerCase()));
-      if (protectedSession) {
-        return {
-          allowed: false,
-          rule: "protected-session",
-          reason: `session ${protectedSession.label || protectedSession.id} (${protectedSession.id}) is protected and cannot be modified by rex-mcp`,
-        };
       }
       if (rule === "write-session") {
         const denied = sessions.find(

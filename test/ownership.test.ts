@@ -286,3 +286,20 @@ test("concurrent processes never clobber each other's sessions or blocks", async
   assert.equal(owned.listBlocks().length, 20);
   cleanup();
 });
+
+test("readOnly Ownership reads legacy state without mutating disk and prune respects observedBefore", () => {
+  const { file, cleanup } = tempStore();
+  writeFileSync(file, JSON.stringify(["session:legacy"]) + "\n");
+  const ro = new Ownership(file, { readOnly: true });
+  assert.deepEqual(ro.list(), [asSession("session:legacy")]);
+  assert.equal(existsSync(`${file}.d`), false);
+
+  const rw = new Ownership(file);
+  rw.add(asSession("session:new"), 2_000);
+  rw.addBlock(asBlock("block:new"), asSession("session:new"), { createdAt: 2_000 });
+  const pruned = rw.prune(new Set([asSession("session:legacy")]), undefined, { observedBefore: 1_500 });
+  assert.deepEqual(pruned, { sessions: 0, blocks: 0 });
+  assert.equal(rw.has(asSession("session:new")), true);
+  assert.equal(rw.hasBlock(asBlock("block:new")), true);
+  cleanup();
+});

@@ -58,7 +58,7 @@ async function resolveOne(rex: RexCli, kind: string, query: string, scopeSession
 
 export async function resolveSession(rex: RexCli, query: string): Promise<SessionRef> {
   const t = await resolveOne(rex, "session", query);
-  return { id: parseSessionId(t.session_id), label: t.label };
+  return { id: parseSessionId(t.session_id), label: typeof t.label === "string" ? t.label : "" };
 }
 
 export async function resolveTarget(rex: RexCli, args: Record<string, unknown>): Promise<Target> {
@@ -89,8 +89,9 @@ function scope(ctx: Ctx): string[] {
 }
 
 async function listLiveSessions(ctx: Ctx) {
+  const observedAt = Date.now();
   const { sessions } = await ctx.rex.json<{ sessions: { session_id: string; label: string }[] }>(["ls", "--json"]);
-  ctx.owned.prune(new Set(sessions.map((s) => parseSessionId(s.session_id))));
+  ctx.owned.prune(new Set(sessions.map((s) => parseSessionId(s.session_id))), undefined, { observedBefore: observedAt });
   return sessions.map((s) => ({ ...s, owned: ctx.owned.has(parseSessionId(s.session_id)) }));
 }
 

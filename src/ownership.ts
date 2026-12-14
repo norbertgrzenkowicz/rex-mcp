@@ -23,6 +23,7 @@ export interface OwnedBlock {
   readonly session: SessionId;
   readonly reapable: boolean;
   readonly createdAt: number;
+  readonly holderPid?: number;
 }
 
 export interface OwnershipSnapshot {
@@ -81,10 +82,17 @@ function parseSessionFile(file: string, raw: unknown): OwnedSession {
 
 function parseBlockFile(file: string, raw: unknown): OwnedBlock {
   if (!raw || typeof raw !== "object") throw new Error(`rex-mcp: ${file} has a malformed block record`);
-  const r = raw as { id?: unknown; session?: unknown; reapable?: unknown; createdAt?: unknown };
+  const r = raw as { id?: unknown; session?: unknown; reapable?: unknown; createdAt?: unknown; holderPid?: unknown };
   if (typeof r.reapable !== "boolean") throw new Error(`rex-mcp: ${file} has an invalid reapable flag`);
   if (typeof r.createdAt !== "number") throw new Error(`rex-mcp: ${file} has an invalid createdAt`);
-  return { id: parseBlockId(r.id), session: parseSessionId(r.session), reapable: r.reapable, createdAt: r.createdAt };
+  const holderPid = typeof r.holderPid === "number" && Number.isInteger(r.holderPid) && r.holderPid > 0 ? r.holderPid : undefined;
+  return {
+    id: parseBlockId(r.id),
+    session: parseSessionId(r.session),
+    reapable: r.reapable,
+    createdAt: r.createdAt,
+    ...(holderPid !== undefined ? { holderPid } : {}),
+  };
 }
 
 /**
@@ -94,15 +102,25 @@ function parseBlockFile(file: string, raw: unknown): OwnedBlock {
  */
 export class Ownership {
   private readonly dir: string;
+  private readonly readOnly: boolean;
 
-  constructor(private readonly file: string) {
+  constructor(private readonly file: string, opts: { readOnly?: boolean } = {}) {
     this.dir = `${file}.d`;
-    this.importLegacy();
+    this.readOnly = opts.readOnly === true;
+    if (!this.readOnly) this.importLegacy();
   }
 
   snapshot(): OwnershipSnapshot {
     const sessions = new Map<SessionId, OwnedSession>();
     const blocks = new Map<BlockId, OwnedBlock>();
+    if (this.readOnly && existsSync(this.file) && !existsSync(join(this.dir, ".imported"))) {
+      const legacy = loadLegacy(this.file);
+      const now = Date.now();
+      for (const id of legacy.sessions) sessions.set(id, { id, createdAt: now });
+      for (const block of legacy.blocks) {
+        blocks.set(block.id, { id: block.id, session: block.session, reapable: false, createdAt: now });
+      }
+    }
     let entries: string[];
     try {
       entries = readdirSync(this.dir);
@@ -166,14 +184,29 @@ export class Ownership {
   addBlock(
     id: BlockId,
     session: SessionId,
-    opts: { reapable?: boolean; createdAt?: number } = {},
+    opts: { reapable?: boolean; createdAt?: number; holderPid?: number } = {},
   ): void {
     const existing = this.getBlock(id);
     const reapable = opts.reapable ?? false;
-    if (existing && existing.session === session && existing.reapable === reapable) return;
-    const createdAt = opts.createdAt ?? Date.now();
+    const holderPid = opts.holderPid;
+    if (
+      existing &&
+      existing.session === session &&
+      existing.reapable === reapable &&
+      existing.holderPid === holderPid
+    ) {
+      return;
+    }
+    const createdAt = opts.createdAt ?? existing?.createdAt ?? Date.now();
     this.ensureDir();
-    this.writeAtomic(this.blockFile(id), JSON.stringify({ id, session, reapable, createdAt }) + "\n");
+    const record: OwnedBlock = {
+      id,
+      session,
+      reapable,
+      createdAt,
+      ...(holderPid !== undefined ? { holderPid } : {}),
+    };
+    this.writeAtomic(this.blockFile(id), JSON.stringify(record) + "\n");
   }
 
   removeBlock(id: BlockId): OwnedBlock | undefined {
@@ -185,19 +218,22 @@ export class Ownership {
   prune(
     liveSessions: ReadonlySet<SessionId>,
     liveBlocksBySession?: ReadonlyMap<SessionId, ReadonlySet<BlockId>>,
-    opts: { staleTmpMs?: number; now?: number } = {},
+    opts: { staleTmpMs?: number; now?: number; observedBefore?: number } = {},
   ): { sessions: number; blocks: number } {
     const staleTmpMs = opts.staleTmpMs ?? 60_000;
     const now = opts.now ?? Date.now();
+    const observedBefore = opts.observedBefore;
     const state = this.snapshot();
     let sessions = 0;
     let blocks = 0;
-    for (const id of state.sessions.keys()) {
-      if (liveSessions.has(id)) continue;
-      rmSync(this.sessionFile(id), { force: true });
+    for (const session of state.sessions.values()) {
+      if (liveSessions.has(session.id)) continue;
+      if (observedBefore !== undefined && session.createdAt >= observedBefore) continue;
+      rmSync(this.sessionFile(session.id), { force: true });
       sessions++;
     }
     for (const block of state.blocks.values()) {
+      if (observedBefore !== undefined && block.createdAt >= observedBefore) continue;
       const liveBlocks = liveBlocksBySession?.get(block.session);
       const dead =
         !liveSessions.has(block.session) ||
