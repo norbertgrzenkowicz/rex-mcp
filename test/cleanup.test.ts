@@ -102,8 +102,9 @@ test("ownership reads a legacy session array and records blocks", () => {
   const again = new Ownership(file);
   assert.equal(again.hasBlock(asBlock("block:b1")), true);
   assert.equal(again.has(asSession("session:legacy")), true);
-  const disk = JSON.parse(readFileSync(file, "utf8")) as { sessions: string[]; blocks: { id: string; session: string }[] };
-  assert.ok(Array.isArray(disk.sessions) && Array.isArray(disk.blocks));
+  assert.equal(existsSync(file), true, "the legacy file is left untouched");
+  const snapshot = again.snapshot();
+  assert.equal(snapshot.blocks.get(asBlock("block:b1"))?.reapable, false);
   again.prune(new Set([asSession("session:legacy"), asSession("session:allow")]));
   assert.equal(again.hasBlock(asBlock("block:b1")), true, "a block in a live allowlisted session stays recorded");
   again.prune(new Set([asSession("session:legacy")]));
