@@ -178,30 +178,45 @@ try {
   let exitBlock = "";
   let keptBlock = "";
   await check("rex_run", async () => {
+    const missingLabel = await raw("rex_run", { session: sessionId, command: ["true"] });
+    assert(missingLabel.isError, "rex_run without label is rejected");
     const run = await call("rex_run", {
       session: sessionId, command: ["sh", "-c", "sleep 1; exit 3"], keep_open: true, label: "exit3",
     });
     exitBlock = run.block_ids[0];
     assert(exitBlock?.startsWith("block:"), "run returns the new block ID");
     assert(run.closed === false, "a run without wait_seconds does not close the block");
+    assert(run.window_label === `${label} Runners`, `unanchored run opens named Runners tab, got ${JSON.stringify(run)}`);
+    const windowsAfterFirst = (await call("rex_list", { kind: "windows", session: sessionId })).windows;
+    assert(
+      windowsAfterFirst.some((w: any) => w.label === `${label} Runners`) &&
+        !windowsAfterFirst.some((w: any) => /^Window [0-9a-f]{6,}$/i.test(w.label ?? "")),
+      `expected named Runners tab with no Window hash, got ${JSON.stringify(windowsAfterFirst)}`,
+    );
     const waited = await call("rex_run", {
-      session: sessionId, command: ["sh", "-c", "echo KEPT_MARKER; exit 5"], keep_open: true, wait_seconds: 15,
+      session: sessionId, command: ["sh", "-c", "echo KEPT_MARKER; exit 5"], keep_open: true, wait_seconds: 15, label: "kept-run",
     });
     keptBlock = waited.block_ids[0];
     assert(waited.wait.exit_code === 5, `run with wait_seconds reports exit 5, got ${JSON.stringify(waited.wait)}`);
     assert(waited.closed === false && String(waited.output).includes("KEPT_MARKER"), "keep_open returns output and leaves the block");
-    const windowsBefore = (await call("rex_list", { kind: "windows", session: sessionId })).windows.length;
+    const windowsAfterSecond = (await call("rex_list", { kind: "windows", session: sessionId })).windows;
+    assert(
+      windowsAfterSecond.length === windowsAfterFirst.length,
+      `second unanchored run should reuse Runners tab (${windowsAfterFirst.length} -> ${windowsAfterSecond.length})`,
+    );
+    const windowsBefore = windowsAfterSecond.length;
     const auto = await call("rex_run", {
-      session: sessionId, command: ["sh", "-c", "echo AUTOCLOSE_MARKER"], wait_seconds: 15, label: "auto-close",
+      session: sessionId, command: ["sh", "-c", "echo AUTOCLOSE_MARKER"], anchor_block: blockId, wait_seconds: 15, label: "auto-close",
     });
     assert(auto.closed === true && auto.wait.exit_code === 0, `waited run closes by default, got ${JSON.stringify(auto)}`);
+    assert(auto.split === "right", `anchored 1-agent run splits right by default, got ${JSON.stringify(auto)}`);
     assert(String(auto.output).includes("AUTOCLOSE_MARKER"), "waited run returns the command output");
     const afterAuto = await call("rex_list", { kind: "blocks", session: sessionId });
     assert(!afterAuto.blocks.some((b: any) => b.block_id === auto.block_ids[0]), "auto-closed block is gone");
     const windowsAfter = (await call("rex_list", { kind: "windows", session: sessionId })).windows.length;
     assert(windowsAfter === windowsBefore, `auto-close left a window behind (${windowsBefore} -> ${windowsAfter})`);
     const split = await call("rex_run", {
-      session: sessionId, command: ["sh", "-c", "echo SPLIT_MARKER"], split: "right", anchor_block: blockId, ratio: 30, wait_seconds: 15,
+      session: sessionId, command: ["sh", "-c", "echo SPLIT_MARKER"], split: "right", anchor_block: blockId, ratio: 30, wait_seconds: 15, label: "split-run",
     });
     assert(split.closed === true && split.wait.exit_code === 0 && String(split.output).includes("SPLIT_MARKER"), "split run closes only its block");
     const splitBlocks = await call("rex_list", { kind: "blocks", session: sessionId });

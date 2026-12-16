@@ -24,6 +24,8 @@ export interface OwnedBlock {
   readonly reapable: boolean;
   readonly createdAt: number;
   readonly holderPid?: number;
+  readonly role?: "helper";
+  readonly parentBlock?: BlockId;
 }
 
 export interface OwnershipSnapshot {
@@ -82,16 +84,28 @@ function parseSessionFile(file: string, raw: unknown): OwnedSession {
 
 function parseBlockFile(file: string, raw: unknown): OwnedBlock {
   if (!raw || typeof raw !== "object") throw new Error(`rex-mcp: ${file} has a malformed block record`);
-  const r = raw as { id?: unknown; session?: unknown; reapable?: unknown; createdAt?: unknown; holderPid?: unknown };
+  const r = raw as {
+    id?: unknown;
+    session?: unknown;
+    reapable?: unknown;
+    createdAt?: unknown;
+    holderPid?: unknown;
+    role?: unknown;
+    parentBlock?: unknown;
+  };
   if (typeof r.reapable !== "boolean") throw new Error(`rex-mcp: ${file} has an invalid reapable flag`);
   if (typeof r.createdAt !== "number") throw new Error(`rex-mcp: ${file} has an invalid createdAt`);
   const holderPid = typeof r.holderPid === "number" && Number.isInteger(r.holderPid) && r.holderPid > 0 ? r.holderPid : undefined;
+  const role = r.role === "helper" ? "helper" : undefined;
+  const parentBlock = typeof r.parentBlock === "string" ? parseBlockId(r.parentBlock) : undefined;
   return {
     id: parseBlockId(r.id),
     session: parseSessionId(r.session),
     reapable: r.reapable,
     createdAt: r.createdAt,
     ...(holderPid !== undefined ? { holderPid } : {}),
+    ...(role !== undefined ? { role } : {}),
+    ...(parentBlock !== undefined ? { parentBlock } : {}),
   };
 }
 
@@ -184,16 +198,20 @@ export class Ownership {
   addBlock(
     id: BlockId,
     session: SessionId,
-    opts: { reapable?: boolean; createdAt?: number; holderPid?: number } = {},
+    opts: { reapable?: boolean; createdAt?: number; holderPid?: number; role?: "helper"; parentBlock?: BlockId } = {},
   ): void {
     const existing = this.getBlock(id);
     const reapable = opts.reapable ?? false;
     const holderPid = opts.holderPid;
+    const role = opts.role === undefined ? existing?.role : opts.role;
+    const parentBlock = opts.parentBlock === undefined ? existing?.parentBlock : opts.parentBlock;
     if (
       existing &&
       existing.session === session &&
       existing.reapable === reapable &&
-      existing.holderPid === holderPid
+      existing.holderPid === holderPid &&
+      existing.role === role &&
+      existing.parentBlock === parentBlock
     ) {
       return;
     }
@@ -205,6 +223,8 @@ export class Ownership {
       reapable,
       createdAt,
       ...(holderPid !== undefined ? { holderPid } : {}),
+      ...(role !== undefined ? { role } : {}),
+      ...(parentBlock !== undefined ? { parentBlock } : {}),
     };
     this.writeAtomic(this.blockFile(id), JSON.stringify(record) + "\n");
   }

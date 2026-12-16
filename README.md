@@ -135,6 +135,15 @@ subscribes to Rex events, wakes on block activity or exit, and backs off while
 the output is idle. `rex_run` creates the block first and then waits with
 `rex wait`, so it never depends on a combined `rex run --wait` result.
 
+## Pane-first placement and naming
+
+Every `rex_run` call requires a short human-readable `label` (for example `dev-server` or `unit-tests`). Instead of opening an unnamed `Window <hex>` tab for each command, `rex_run` reads `session.view` and places the pane based on the calling tab's layout:
+
+- **1 agent in the tab.** Split to the right (up to 4 stacked helper panes on the right column).
+- **2 agents in the tab.** Split below the calling agent (up to 2 helper panes per agent).
+- **3 or 4 agents in the tab.** At most 1 helper pane directly below the calling agent.
+- **Overflow or no anchor.** Pack into a named `<Task> Runners` tab (up to 8 panes per tab, then `<Task> Runners 2`, and so on) created through `rex window new`. Local stdio agents auto-anchor from `REX_SESSION` and `REX_BLOCK`; unanchored remote calls go straight to `<Task> Runners`.
+
 ## Closing blocks when the work finishes
 
 A one-off command goes through `rex_run` with `wait_seconds`. The call creates

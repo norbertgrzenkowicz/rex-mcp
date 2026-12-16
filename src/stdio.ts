@@ -3,7 +3,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CLOSE_HELP, mainClose } from "./close.js";
 import { loadConfig } from "./config.js";
 import { EventLog } from "./events.js";
-import { Lifecycle } from "./lifecycle.js";
+import { parseBlockId, parseSessionId } from "./ids.js";
+import { Lifecycle, type CallerContext } from "./lifecycle.js";
 import { Ownership } from "./ownership.js";
 import { RexCli } from "./rex.js";
 import { buildServer } from "./server.js";
@@ -63,7 +64,19 @@ async function run(): Promise<void> {
   const rex = new RexCli(config.rexPath, config.server);
   const events = new EventLog(rex);
   const owned = new Ownership(config.stateFile);
-  const lifecycle = new Lifecycle({ rex, owned, events, config });
+  const envSession = process.env.REX_SESSION;
+  const envBlock = process.env.REX_BLOCK;
+  const callerContext: CallerContext | undefined =
+    envSession?.startsWith("session:") && envBlock?.startsWith("block:")
+      ? { session: parseSessionId(envSession), block: parseBlockId(envBlock) }
+      : undefined;
+  const lifecycle = new Lifecycle({
+    rex,
+    owned,
+    events,
+    config,
+    ...(callerContext ? { callerContext } : {}),
+  });
   const core = { rex, config, owned, events, lifecycle };
 
   events.start();

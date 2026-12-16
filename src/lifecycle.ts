@@ -3,15 +3,22 @@ import type { EventLog } from "./events.js";
 import { parseBlockId, parseSessionId, parseWindowId, type BlockId, type SessionId, type WindowId } from "./ids.js";
 import type { Ownership, OwnershipSnapshot } from "./ownership.js";
 import { decide, type SessionRef } from "./policy.js";
+import { planPlacement, type SessionView, type SplitDirection, type PlacementPlan } from "./placement.js";
 import { RexError, sliceUtf8Tail, type RexCli } from "./rex.js";
+
+export interface CallerContext {
+  readonly session: SessionId;
+  readonly block: BlockId;
+}
 
 export interface RunRequest {
   readonly command: readonly string[];
   readonly cwd?: string;
-  readonly split?: string;
+  readonly split?: SplitDirection;
   readonly anchorBlock?: BlockId;
   readonly ratio?: number;
-  readonly label?: string;
+  readonly label: string;
+  readonly task?: string;
   readonly keepOpen?: boolean;
   readonly waitSeconds?: number;
   readonly closeOnTimeout?: boolean;
@@ -30,11 +37,31 @@ export interface WaitOutcome {
 export interface RunOutcome {
   readonly block_ids: BlockId[];
   readonly window_id?: WindowId;
+  readonly window_label?: string;
+  readonly split?: SplitDirection;
+  readonly anchor_block?: BlockId;
   readonly output?: string;
   readonly capture_error?: string;
   readonly closed?: boolean;
   readonly close_error?: string;
   readonly wait?: WaitOutcome;
+}
+
+export function rexWindowNewArgs(input: {
+  session: string;
+  windowLabel: string;
+  cwd?: string;
+  keepOpen?: boolean;
+  command: readonly string[];
+}): string[] {
+  return [
+    "window", "new", "-s", input.session, input.windowLabel,
+    "--focus=false", "--json",
+    ...(input.cwd ? ["-c", input.cwd] : []),
+    ...(input.keepOpen ? ["--keep-open"] : []),
+    "--",
+    ...input.command,
+  ];
 }
 
 export function rexRunArgs(input: {
@@ -251,6 +278,7 @@ interface LifecycleDeps {
   owned: Ownership;
   events?: Pick<EventLog, "subscribe">;
   config: Config;
+  callerContext?: CallerContext;
 }
 
 export class Lifecycle {
@@ -258,6 +286,7 @@ export class Lifecycle {
   private readonly owned: Ownership;
   private readonly events?: Pick<EventLog, "subscribe">;
   private readonly config: Config;
+  private readonly callerContext?: CallerContext;
   private readonly inFlight = new Set<BlockId>();
   private readonly exitedSince = new Map<BlockId, number>();
   private readonly emptySince = new Map<SessionId, number>();
@@ -272,20 +301,70 @@ export class Lifecycle {
     this.owned = deps.owned;
     this.events = deps.events;
     this.config = deps.config;
+    this.callerContext = deps.callerContext;
   }
 
   async run(session: SessionId, req: RunRequest): Promise<RunOutcome> {
-    const argv = rexRunArgs({
-      session,
-      block: req.anchorBlock,
-      cwd: req.cwd,
-      split: req.split,
-      ratio: req.ratio,
-      label: req.label,
-      keepOpen: req.keepOpen || req.waitSeconds !== undefined,
-      command: req.command,
-    });
-    const created = await this.rex.json<{ block_ids?: string[]; window_id?: string }>(argv);
+    const label = req.label.trim();
+    if (label === "") throw new Error("input: rex_run requires a non-empty label");
+    if (label.startsWith("-")) throw new Error("input: block label must not start with '-'");
+    let task: string | undefined;
+    if (req.task !== undefined) {
+      const trimmedTask = req.task.trim();
+      if (trimmedTask.startsWith("-")) throw new Error("input: task must not start with '-'");
+      if (trimmedTask !== "") task = trimmedTask;
+    }
+
+    const effectiveAnchor =
+      req.anchorBlock ?? (this.callerContext?.session === session ? this.callerContext.block : undefined);
+
+    let placement: PlacementPlan;
+    if (req.split !== undefined && effectiveAnchor !== undefined) {
+      placement = {
+        kind: "split" as const,
+        anchor: effectiveAnchor,
+        direction: req.split,
+        ...(req.ratio !== undefined ? { ratio: req.ratio } : {}),
+        parentBlock: effectiveAnchor,
+      };
+    } else {
+      const view = await this.rex.json<SessionView | null | undefined>([
+        "api", "call", "-s", session, "session.view",
+      ]);
+      placement = planPlacement({
+        view: view ?? {},
+        anchorBlock: effectiveAnchor,
+        explicitSplit: req.split,
+        explicitRatio: req.ratio,
+        task,
+        blockLabel: label,
+        ownedBlocks: this.owned.snapshot().blocks,
+      });
+    }
+
+    let created: { block_ids?: string[]; window_id?: string };
+    if (placement.kind === "split") {
+      const argv = rexRunArgs({
+        session,
+        block: placement.anchor,
+        cwd: req.cwd,
+        split: placement.direction,
+        ratio: placement.ratio,
+        label,
+        keepOpen: req.keepOpen || req.waitSeconds !== undefined,
+        command: req.command,
+      });
+      created = await this.rex.json(argv);
+    } else {
+      const argv = rexWindowNewArgs({
+        session,
+        windowLabel: placement.windowLabel,
+        cwd: req.cwd,
+        keepOpen: req.keepOpen || req.waitSeconds !== undefined,
+        command: req.command,
+      });
+      created = await this.rex.json(argv);
+    }
     const blockIds: BlockId[] = [];
     for (const raw of created?.block_ids ?? []) {
       if (typeof raw === "string" && raw.startsWith("block:")) blockIds.push(parseBlockId(raw));
@@ -298,13 +377,31 @@ export class Lifecycle {
     for (const bid of blockIds) {
       this.owned.addBlock(bid, session, {
         reapable: !req.keepOpen,
+        role: "helper",
+        ...(placement.parentBlock ? { parentBlock: placement.parentBlock } : {}),
         ...(holderPid !== undefined ? { holderPid } : {}),
       });
     }
+    if (placement.kind === "new-window") {
+      for (const bid of blockIds) {
+        try {
+          await this.rex.json(["api", "call", "-s", session, "session.set_block_label", "-"], {
+            stdin: JSON.stringify({ session_id: session, block_id: bid, label }),
+          });
+        } catch {
+          // A short-lived unwaited command may exit before the relabel completes.
+        }
+      }
+    }
+    const placementMeta = {
+      ...(placement.windowLabel !== undefined ? { window_label: placement.windowLabel } : {}),
+      ...(placement.kind === "split" ? { split: placement.direction, anchor_block: placement.anchor } : {}),
+    };
     if (req.waitSeconds === undefined) {
       return {
         block_ids: blockIds,
         ...(windowId ? { window_id: windowId } : {}),
+        ...placementMeta,
         closed: false,
       };
     }
@@ -349,6 +446,7 @@ export class Lifecycle {
       return {
         block_ids: blockIds,
         ...(windowId ? { window_id: windowId } : {}),
+        ...placementMeta,
         output,
         ...(captureError ? { capture_error: captureError } : {}),
         closed,

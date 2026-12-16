@@ -33,7 +33,26 @@ interface FakeScript {
   exec?: (args: readonly string[], opts?: ExecOptions) => Partial<ExecResult> | Promise<Partial<ExecResult>>;
   run?: (args: readonly string[], opts?: ExecOptions) => string | Promise<string>;
   json?: (args: readonly string[], opts?: ExecOptions) => unknown | Promise<unknown>;
+  view?: (args: readonly string[], opts?: ExecOptions) => unknown | Promise<unknown>;
 }
+
+const DEFAULT_VIEW = {
+  session_id: "session:s",
+  label: "work",
+  windows: [
+    {
+      window_id: "window:w1",
+      label: "main",
+      layers: [
+        {
+          kind: "tiled",
+          layout: { block_id: "block:anchor", rect: [0, 0, 1, 1] },
+          blocks: [{ block_id: "block:anchor", label: "anchor" }],
+        },
+      ],
+    },
+  ],
+};
 
 class FakeRex {
   readonly calls: Call[] = [];
@@ -52,6 +71,9 @@ class FakeRex {
 
   async json<T = unknown>(args: readonly string[], opts?: ExecOptions): Promise<T> {
     this.calls.push({ method: "json", args: [...args], ...(opts ? { opts } : {}) });
+    if (args[0] === "api" && args.includes("session.view")) {
+      return (this.script.view ? await this.script.view(args, opts) : DEFAULT_VIEW) as T;
+    }
     if (this.script.json) return (await this.script.json(args, opts)) as T;
     if (args[0] === "ls") return { sessions: [] } as T;
     if (args[0] === "run") return { block_ids: ["block:b1"], window_id: "window:w1" } as T;
@@ -232,27 +254,41 @@ test("an unwaited run records ownership without waiting or closing", async (t) =
     json: () => ({ block_ids: [call++ === 0 ? "block:b1" : "block:b2"], window_id: "window:w1" }),
   });
 
-  const background = await lifecycle.run(asSession("session:s"), { command: ["npm", "start"] });
+  const background = await lifecycle.run(asSession("session:s"), {
+    command: ["npm", "start"],
+    label: "dev-server",
+    anchorBlock: asBlock("block:anchor"),
+  });
   assert.deepEqual(background, {
     block_ids: ["block:b1"],
     window_id: "window:w1",
+    window_label: "main",
+    split: "right",
+    anchor_block: asBlock("block:anchor"),
     closed: false,
   });
   assert.equal(owned.getBlock(asBlock("block:b1"))?.reapable, true);
-  const create = rex.calls[0]!;
+  assert.equal(owned.getBlock(asBlock("block:b1"))?.role, "helper");
+  assert.equal(owned.getBlock(asBlock("block:b1"))?.parentBlock, asBlock("block:anchor"));
+  const create = rex.calls.find((c) => c.args[0] === "run")!;
   assert.equal(create.method, "json");
   assert.deepEqual(create.args.slice(0, 5), ["run", "--json", "--focus=false", "-s", "session:s"]);
   assert.equal(create.args.includes("--wait"), false);
   assert.equal(create.args.includes("--keep-open"), false);
-  assert.equal(rex.calls.length, 1);
+  assert.equal(rex.calls.length, 2);
 
-  const kept = await lifecycle.run(asSession("session:s"), { command: ["sleep", "99"], keepOpen: true });
+  const kept = await lifecycle.run(asSession("session:s"), {
+    command: ["sleep", "99"],
+    keepOpen: true,
+    label: "sleeper",
+    anchorBlock: asBlock("block:anchor"),
+  });
   assert.equal(kept.closed, false);
   assert.equal(owned.getBlock(asBlock("block:b2"))?.reapable, false);
-  const keptCreate = rex.calls[1]!;
-  assert.ok(keptCreate.args.includes("--keep-open"));
+  const keptCreate = rex.calls.find((c) => c.args[0] === "run" && c.args.includes("--keep-open"))!;
+  assert.ok(keptCreate);
   assert.equal(keptCreate.args.includes("--wait"), false);
-  assert.equal(rex.calls.length, 2);
+  assert.equal(rex.calls.length, 4);
 });
 
 test("a waited run records reapable ownership before waiting, captures, and closes only the block", async (t) => {
@@ -281,6 +317,8 @@ test("a waited run records reapable ownership before waiting, captures, and clos
   const result = await lifecycle.run(asSession("session:s"), {
     command: ["sh", "-c", "echo AUTOCLOSE_MARKER; exit 4"],
     waitSeconds: 5,
+    label: "autoclose",
+    anchorBlock: asBlock("block:anchor"),
   });
   assert.equal(result.closed, true);
   assert.equal(result.output, "AUTOCLOSE_MARKER\n");
@@ -290,12 +328,12 @@ test("a waited run records reapable ownership before waiting, captures, and clos
   assert.equal(owned.hasBlock(asBlock("block:b1")), false);
   assert.deepEqual(
     rex.calls.map((c) => `${c.method}:${c.args[0]}`),
-    ["json:run", "exec:wait", "exec:capture", "run:block"],
+    ["json:api", "json:run", "exec:wait", "exec:capture", "run:block"],
   );
-  const create = rex.calls[0]!;
+  const create = rex.calls[1]!;
   assert.ok(create.args.includes("--keep-open"));
   assert.equal(create.args.includes("--wait"), false);
-  assert.deepEqual(rex.calls[3]!.args, ["block", "close", "-s", "session:s", "block:b1"]);
+  assert.deepEqual(rex.calls[4]!.args, ["block", "close", "-s", "session:s", "block:b1"]);
   assert.equal(
     rex.calls.some((c) => c.args[0] === "window" || (c.args[0] === "block" && c.args[1] === "ls")),
     false,
@@ -324,6 +362,8 @@ test("a waited run with keepOpen records reapable false and does not close", asy
     command: ["make"],
     waitSeconds: 10,
     keepOpen: true,
+    label: "keep",
+    anchorBlock: asBlock("block:anchor"),
   });
   assert.equal(result.closed, false);
   assert.equal(result.output, "partial\n");
@@ -355,6 +395,8 @@ test("a waited run timeout leaves the block open by default and closes it with c
       command: ["sleep", "30"],
       waitSeconds: 1,
       closeOnTimeout: closeOnTimeout || undefined,
+      label: "hung",
+      anchorBlock: asBlock("block:anchor"),
     });
     assert.deepEqual(result.wait, { done: false, timed_out: true });
     if (closeOnTimeout) {
@@ -391,6 +433,8 @@ test("a waited run closes the block when capture fails and reports capture_error
   const result = await lifecycle.run(asSession("session:s"), {
     command: ["true"],
     waitSeconds: 5,
+    label: "capture-fail",
+    anchorBlock: asBlock("block:anchor"),
   });
   assert.equal(result.closed, true);
   assert.equal(result.output, undefined);
@@ -416,7 +460,12 @@ test("a waited run closes the created block when waitExit throws and rethrows", 
   });
 
   await assert.rejects(
-    lifecycle.run(asSession("session:s"), { command: ["true"], waitSeconds: 5 }),
+    lifecycle.run(asSession("session:s"), {
+      command: ["true"],
+      waitSeconds: 5,
+      label: "throws",
+      anchorBlock: asBlock("block:anchor"),
+    }),
     RexError,
   );
   assert.equal(owned.hasBlock(asBlock("block:b1")), false);
@@ -431,7 +480,13 @@ test("a waited run closes the created block when waitExit throws and rethrows", 
     },
   });
   await assert.rejects(
-    kept.lifecycle.run(asSession("session:s"), { command: ["true"], waitSeconds: 5, keepOpen: true }),
+    kept.lifecycle.run(asSession("session:s"), {
+      command: ["true"],
+      waitSeconds: 5,
+      keepOpen: true,
+      label: "throws-keep",
+      anchorBlock: asBlock("block:anchor"),
+    }),
     RexError,
   );
   assert.equal(keptOwned.hasBlock(asBlock("block:b1")), true);
@@ -463,6 +518,8 @@ test("a waited run closes every created block even when an earlier close fails",
   const result = await lifecycle.run(asSession("session:s"), {
     command: ["true"],
     waitSeconds: 5,
+    label: "multi-close",
+    anchorBlock: asBlock("block:anchor"),
   });
   assert.equal(result.closed, false);
   assert.match(result.close_error ?? "", /close a failed/);
@@ -1157,6 +1214,14 @@ test("rex_session_create rejects a leading-dash label and records initial blocks
   assert.equal(created.block_id, "block:init");
   assert.equal(owned.has(asSession("session:new")), true);
   assert.equal(owned.getBlock(asBlock("block:init"))?.reapable, false);
+  assert.deepEqual(rex.calls[0]!.args, ["new", "work", "--json", "--window", "work"]);
+
+  const rejectingWindow = new FakeRex();
+  await assert.rejects(
+    callTool("rex_session_create", { label: "work", window: "-s" }, makeCtx(owned, rejectingWindow)),
+    /input:/,
+  );
+  assert.equal(rejectingWindow.calls.length, 0);
 });
 
 test("rex_api_call rejects leading-dash methods and case-variant session_id keys", async (t) => {

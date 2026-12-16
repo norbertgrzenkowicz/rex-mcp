@@ -213,7 +213,7 @@ export const tools: Tool[] = [
   tool({
     name: "rex_run",
     description:
-      "Run a command in a new block (a new window, or a split beside `anchor_block`). Never takes focus. With `wait_seconds`, wait until the command exits, return its screen as `output`, and close the block; Rex closes a window whose last block closed. That is the default for a one-off command. Set `keep_open` true to leave the block up after it exits, for a dev server or an interactive agent. If the wait times out, the program is still running and the block stays open unless `close_on_timeout` is true; close it with rex_block_close if you are done with it. Without `wait_seconds` the call returns once the block exists and does not close it. Rex closes that block when the program exits, unless `keep_open` is true. Nothing is closed for being idle. A long-lived program closes its own block when it finishes by running `rex-mcp close` (see the README). That command refuses wispy-fjord, tmux session claude-rc, and claude --remote-control.",
+      "Run a command in a new block in a new pane. Takes a required short human-readable `label`. Pane-first placement: with 1 agent in the tab, split its right side then below the lowest helper (up to 4 helpers); with 2 agents, split below each agent then beside its helper (up to 2 helpers per agent); with 3-4 agents, split below the calling agent (1 helper max); overflow, an unanchored call, or a call from a Runners tab goes into a supportive `<Task> Runners` tab (up to 8 panes per tab, then `<Task> Runners 2`, ...). `task` names that overflow tab; it defaults to the current tab label or session label. An explicit `split` with an anchor overrides placement. Never takes focus. With `wait_seconds`, wait until the command exits, return its screen as `output`, and close the block; Rex closes a window whose last block closed. That is the default for a one-off command. Set `keep_open` true to leave the block up after it exits, for a dev server or an interactive agent. If the wait times out, the program is still running and the block stays open unless `close_on_timeout` is true; close it with rex_block_close if you are done with it. Without `wait_seconds` the call returns once the block exists and does not close it. Rex closes that block when the program exits, unless `keep_open` is true. Nothing is closed for being idle. A long-lived program closes its own block when it finishes by running `rex-mcp close` (see the README). That command refuses wispy-fjord, tmux session claude-rc, and claude --remote-control.",
     access: "write-session",
     input: {
       session: session.optional(),
@@ -222,7 +222,8 @@ export const tools: Tool[] = [
       split: z.enum(["right", "left", "above", "below"]).optional(),
       anchor_block: block.optional(),
       ratio: z.number().int().min(1).max(99).optional(),
-      label: z.string().optional(),
+      label: z.string().trim().min(1).describe("Required short human-readable label for the pane (e.g. 'dev-server', 'unit-tests')"),
+      task: z.string().optional().describe("Task name for '<Task> Runners' overflow tabs; defaults to the current tab or session label"),
       keep_open: z.boolean().optional(),
       wait_seconds: z.number().positive().max(3600).optional(),
       close_on_timeout: z.boolean().optional(),
@@ -237,6 +238,7 @@ export const tools: Tool[] = [
         anchorBlock: ctx.target.block,
         ratio: a.ratio,
         label: a.label,
+        task: a.task,
         keepOpen: a.keep_open === true,
         waitSeconds: a.wait_seconds,
         closeOnTimeout: a.close_on_timeout,
@@ -258,13 +260,15 @@ export const tools: Tool[] = [
     },
     async handler(a, ctx) {
       if (a.label?.startsWith("-")) throw new Error("input: session label must not start with '-'");
+      if (a.window?.startsWith("-")) throw new Error("input: window label must not start with '-'");
+      const windowLabel = a.window ?? a.label;
       const created = await ctx.rex.json<{
         session_id: string;
         initial_windows?: { window_id: string; block_ids: string[] }[];
       }>([
         "new", ...(a.label ? [a.label] : []), "--json",
         ...(a.cwd ? ["-c", a.cwd] : []),
-        ...(a.window ? ["--window", a.window] : []),
+        ...(windowLabel ? ["--window", windowLabel] : []),
         ...(a.command ? ["--", ...a.command] : []),
       ]);
       const id = parseSessionId(created.session_id);
