@@ -4,7 +4,7 @@ TypeScript MCP server that lets AI assistants inspect and manage a Rex server vi
 
 ## Engineering & checks
 - Run `npm run build` and `npm test` (`npm run test:unit` for fast offline tests) before finishing.
-- Architecture and scope rules live in `DESIGN.md`; encode repeated mistakes as unit tests.
+- Architecture and scope rules live in `DESIGN.md`.
 - Read any Rex session, but write/kill only sessions this server created or was explicitly granted.
 
 ## Config
