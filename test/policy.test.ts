@@ -66,6 +66,7 @@ test("loadConfig strips wildcard writeAllowlist entries, populates warnings, and
       assert.deepEqual(config.warnings, [
         'writeAllowlist entry "*" was ignored; wildcard writes disable ownership isolation',
       ]);
+      assert.equal(config.maxPanesPerWindow, 8);
       assert.equal(config.janitorIntervalMs, 60_000);
       assert.equal(config.reapGraceMs, 30_000);
     },
@@ -306,5 +307,20 @@ test("classifyMethod and classifyBlockMethod share the block.method classificati
   assert.equal(classifyBlockMethod("write"), "write-session");
   for (const name of ["format", "size", "process", "write", "unknown_method"]) {
     assert.equal(classifyBlockMethod(name), classifyMethod("block.method", { method: name }, []));
+  }
+});
+
+test("pane limits must be positive integers", () => {
+  for (const value of [0, -1, 1.5]) {
+    withTempConfig({ maxPanesPerWindow: value }, (env) => assert.throws(() => loadConfig(env), /maxPanesPerWindow/));
+  }
+  withTempConfig({ maxPanesPerWindow: 4 }, (env) => assert.equal(loadConfig(env).maxPanesPerWindow, 4));
+});
+
+test("raw creation methods cannot bypass placement even if listed in unblockMethods", () => {
+  for (const method of ["session.new_block", "session.new_layer", "session.new_split", "session.new_window"]) {
+    const rule = classifyMethod(method, {}, [method]);
+    assert.equal(rule, "placement");
+    assert.equal(decide({ rule, sessions: [], owned: snapshot(), config: baseConfig }).allowed, false);
   }
 });

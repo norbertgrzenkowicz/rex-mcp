@@ -2,7 +2,7 @@ import type { Config } from "./config.js";
 import type { EventLog } from "./events.js";
 import { parseBlockId, parseSessionId, parseWindowId, type BlockId, type SessionId, type WindowId } from "./ids.js";
 import type { Ownership, OwnershipSnapshot } from "./ownership.js";
-import { decide, type SessionRef } from "./policy.js";
+import { decide, effectiveProtectedLabels, requireMainLabel, type SessionRef } from "./policy.js";
 import { planPlacement, type SessionView, type SplitDirection, type PlacementPlan } from "./placement.js";
 import { RexError, sliceUtf8Tail, type RexCli } from "./rex.js";
 
@@ -19,6 +19,7 @@ export interface RunRequest {
   readonly ratio?: number;
   readonly label: string;
   readonly task?: string;
+  readonly role?: "agent" | "helper";
   readonly keepOpen?: boolean;
   readonly waitSeconds?: number;
   readonly closeOnTimeout?: boolean;
@@ -35,6 +36,7 @@ export interface WaitOutcome {
 }
 
 export interface RunOutcome {
+  readonly session_id: SessionId;
   readonly block_ids: BlockId[];
   readonly window_id?: WindowId;
   readonly window_label?: string;
@@ -66,9 +68,9 @@ export function rexWindowNewArgs(input: {
 
 export function rexRunArgs(input: {
   session: string;
-  block?: string;
+  block: BlockId;
   cwd?: string;
-  split?: string;
+  split: SplitDirection;
   ratio?: number;
   label?: string;
   keepOpen?: boolean;
@@ -76,9 +78,9 @@ export function rexRunArgs(input: {
 }): string[] {
   return [
     "run", "--json", "--focus=false", "-s", input.session,
-    ...(input.block ? ["-b", input.block] : []),
+    "-b", input.block,
     ...(input.cwd ? ["-c", input.cwd] : []),
-    ...(input.split ? [`--split=${input.split}`] : []),
+    `--split=${input.split}`,
     ...(input.ratio !== undefined ? ["--ratio", String(input.ratio)] : []),
     ...(input.label ? ["--label", input.label] : []),
     ...(input.keepOpen ? ["--keep-open"] : []),
@@ -273,6 +275,26 @@ function isGoneError(err: unknown): boolean {
   return /not[_ ]found|session_not_found|no such|does not exist/i.test(`${err.stderr}\n${err.stdout}`);
 }
 
+type Destination = {
+  session: SessionId;
+  placement: Exclude<PlacementPlan, { kind: "full" }>;
+} | {
+  placement: { kind: "new-session"; windowLabel: string };
+};
+
+function isAgent(req: RunRequest): boolean {
+  if (req.role === "agent") return true;
+  const [program = "", ...args] = req.command;
+  const executable = program.split("/").pop() ?? "";
+  const agent = /^(?:.*\/)?(?:claude|codex|opencode|gemini|cursor-agent|agy)$/i;
+  if (agent.test(executable)) return true;
+  if (/^(env|command|exec|npx|bunx)$/.test(executable)) return args.some((arg) => agent.test(arg));
+  if (/^(sh|bash|zsh|fish)$/.test(executable)) {
+    return args.some((arg) => arg.split(/[\s;&|]+/).some((word) => agent.test(word)));
+  }
+  return false;
+}
+
 interface LifecycleDeps {
   rex: RexCli;
   owned: Ownership;
@@ -287,6 +309,7 @@ export class Lifecycle {
   private readonly events?: Pick<EventLog, "subscribe">;
   private readonly config: Config;
   private readonly callerContext?: CallerContext;
+  private creationQueue = Promise.resolve();
   private readonly inFlight = new Set<BlockId>();
   private readonly exitedSince = new Map<BlockId, number>();
   private readonly emptySince = new Map<SessionId, number>();
@@ -304,66 +327,93 @@ export class Lifecycle {
     this.callerContext = deps.callerContext;
   }
 
-  async run(session: SessionId, req: RunRequest): Promise<RunOutcome> {
-    const label = req.label.trim();
-    if (label === "") throw new Error("input: rex_run requires a non-empty label");
-    if (label.startsWith("-")) throw new Error("input: block label must not start with '-'");
-    let task: string | undefined;
-    if (req.task !== undefined) {
-      const trimmedTask = req.task.trim();
-      if (trimmedTask.startsWith("-")) throw new Error("input: task must not start with '-'");
-      if (trimmedTask !== "") task = trimmedTask;
+  private async destination(session: SessionId, req: RunRequest, agent: boolean): Promise<Destination> {
+    const readView = async (id: SessionId) => {
+      const view = await this.rex.json<SessionView & { label: string }>(["api", "call", "-s", id, "session.view"]);
+      if (!view?.label) throw new Error("Missing Rex session layout");
+      return view;
+    };
+    const view = await readView(session);
+    const project = view.label.trim();
+    requireMainLabel(project);
+    const input = {
+      blockLabel: req.label,
+      maxPanesPerWindow: this.config.maxPanesPerWindow,
+      explicitSplit: req.split,
+      explicitRatio: req.ratio,
+      ownedBlocks: this.owned.snapshot().blocks,
+    };
+    const placement = planPlacement({
+      ...input,
+      view,
+      role: agent ? "agent" : "helper",
+      anchorBlock: req.anchorBlock ?? (this.callerContext?.session === session ? this.callerContext.block : undefined),
+    });
+    if (placement.kind !== "full") return { session, placement };
+    if (agent) throw new Error("policy: main session is full. Free a main pane before starting a coding agent.");
+    if (!project || project.startsWith("-")) throw new Error("Invalid project label for overflow");
+
+    const { sessions } = await this.rex.json<{ sessions: { session_id: string; label: string }[] }>(["ls", "--json"]);
+    const base = `${project} Runners`;
+    const runners = new Map<number, typeof sessions[number]>();
+    for (const entry of sessions) {
+      const name = entry.label.trim().toLowerCase();
+      if (!name.startsWith(base.toLowerCase())) continue;
+      const suffix = name.slice(base.length);
+      if (suffix && !/^ [1-9]\d*$/.test(suffix)) continue;
+      const number = suffix ? Number(suffix) : 1;
+      if (runners.has(number)) throw new Error(`Ambiguous overflow session: ${entry.label}`);
+      runners.set(number, entry);
     }
+    for (const [, match] of [...runners].sort(([a], [b]) => a - b)) {
+      const id = parseSessionId(match.session_id);
+      const runner = await readView(id);
+      if (runner.label !== match.label) throw new Error("Overflow session changed during placement");
+      const next = planPlacement({ ...input, view: runner, overflow: true });
+      if (next.kind === "full") continue;
+      const decision = decide({
+        rule: "write-session", sessions: [{ id, label: match.label }],
+        owned: this.owned.snapshot(), config: this.config,
+      });
+      if (!decision.allowed) throw new Error(`policy: refused by rule ${decision.rule}: ${decision.reason}`);
+      return { session: id, placement: next };
+    }
+    let number = 1;
+    while (runners.has(number)) number++;
+    const label = number === 1 ? base : `${base} ${number}`;
+    if (effectiveProtectedLabels(this.config.protectedSessionLabels).includes(label.toLowerCase())) {
+      throw new Error(`policy: protected-session: ${label}`);
+    }
+    return { placement: { kind: "new-session", windowLabel: label } };
+  }
 
-    const effectiveAnchor =
-      req.anchorBlock ?? (this.callerContext?.session === session ? this.callerContext.block : undefined);
-
-    let placement: PlacementPlan;
-    if (req.split !== undefined && effectiveAnchor !== undefined) {
-      placement = {
-        kind: "split" as const,
-        anchor: effectiveAnchor,
-        direction: req.split,
-        ...(req.ratio !== undefined ? { ratio: req.ratio } : {}),
-        parentBlock: effectiveAnchor,
-      };
+  private async createPane(main: SessionId, req: RunRequest) {
+    const agent = isAgent(req);
+    const destination = await this.destination(main, req, agent);
+    const { placement } = destination;
+    const label = req.label;
+    const keepOpen = req.keepOpen || req.waitSeconds !== undefined;
+    let session: SessionId;
+    type CreatedWindow = { block_ids?: string[]; window_id?: string };
+    let created: CreatedWindow;
+    if ("session" in destination) {
+      session = destination.session;
+      const common = { session, cwd: req.cwd, keepOpen, command: req.command };
+      const plan = destination.placement;
+      created = await this.rex.json(plan.kind === "split"
+        ? rexRunArgs({ ...common, block: plan.anchor, split: plan.direction, ratio: plan.ratio, label })
+        : rexWindowNewArgs({ ...common, windowLabel: plan.windowLabel }));
     } else {
-      const view = await this.rex.json<SessionView | null | undefined>([
-        "api", "call", "-s", session, "session.view",
+      const name = destination.placement.windowLabel;
+      const result = await this.rex.json<{ session_id: string; initial_windows: CreatedWindow[] }>([
+        "new", name, "--json", "--window", name,
+        ...(req.cwd ? ["-c", req.cwd] : []),
+        ...(keepOpen ? ["--keep-open"] : []),
+        "--", ...req.command,
       ]);
-      placement = planPlacement({
-        view: view ?? {},
-        anchorBlock: effectiveAnchor,
-        explicitSplit: req.split,
-        explicitRatio: req.ratio,
-        task,
-        blockLabel: label,
-        ownedBlocks: this.owned.snapshot().blocks,
-      });
-    }
-
-    let created: { block_ids?: string[]; window_id?: string };
-    if (placement.kind === "split") {
-      const argv = rexRunArgs({
-        session,
-        block: placement.anchor,
-        cwd: req.cwd,
-        split: placement.direction,
-        ratio: placement.ratio,
-        label,
-        keepOpen: req.keepOpen || req.waitSeconds !== undefined,
-        command: req.command,
-      });
-      created = await this.rex.json(argv);
-    } else {
-      const argv = rexWindowNewArgs({
-        session,
-        windowLabel: placement.windowLabel,
-        cwd: req.cwd,
-        keepOpen: req.keepOpen || req.waitSeconds !== undefined,
-        command: req.command,
-      });
-      created = await this.rex.json(argv);
+      session = parseSessionId(result.session_id);
+      this.owned.add(session);
+      created = result.initial_windows[0]!;
     }
     const blockIds: BlockId[] = [];
     for (const raw of created?.block_ids ?? []) {
@@ -377,12 +427,12 @@ export class Lifecycle {
     for (const bid of blockIds) {
       this.owned.addBlock(bid, session, {
         reapable: !req.keepOpen,
-        role: "helper",
-        ...(placement.parentBlock ? { parentBlock: placement.parentBlock } : {}),
+        ...(agent ? {} : { role: "helper" as const }),
+        ...(placement.kind === "split" && placement.parentBlock ? { parentBlock: placement.parentBlock } : {}),
         ...(holderPid !== undefined ? { holderPid } : {}),
       });
     }
-    if (placement.kind === "new-window") {
+    if (placement.kind !== "split") {
       for (const bid of blockIds) {
         try {
           await this.rex.json(["api", "call", "-s", session, "session.set_block_label", "-"], {
@@ -397,14 +447,25 @@ export class Lifecycle {
       ...(placement.windowLabel !== undefined ? { window_label: placement.windowLabel } : {}),
       ...(placement.kind === "split" ? { split: placement.direction, anchor_block: placement.anchor } : {}),
     };
-    if (req.waitSeconds === undefined) {
-      return {
-        block_ids: blockIds,
-        ...(windowId ? { window_id: windowId } : {}),
-        ...placementMeta,
-        closed: false,
-      };
-    }
+    return { session, blockIds, windowId, placementMeta };
+  }
+
+  async run(main: SessionId, req: RunRequest): Promise<RunOutcome> {
+    const label = req.label.trim();
+    if (label === "") throw new Error("input: rex_run requires a non-empty label");
+    if (label.startsWith("-")) throw new Error("input: block label must not start with '-'");
+    if (req.task?.trim().startsWith("-")) throw new Error("input: task must not start with '-'");
+
+    const creation = this.creationQueue.then(() => this.createPane(main, { ...req, label }));
+    this.creationQueue = creation.then(() => {}, () => {});
+    const { session, blockIds, windowId, placementMeta } = await creation;
+    const result = {
+      session_id: session,
+      block_ids: blockIds,
+      ...(windowId ? { window_id: windowId } : {}),
+      ...placementMeta,
+    };
+    if (req.waitSeconds === undefined) return { ...result, closed: false };
     const timeoutSeconds = req.waitSeconds;
     const closedSet = new Set<BlockId>();
     for (const bid of blockIds) this.inFlight.add(bid);
@@ -444,9 +505,7 @@ export class Lifecycle {
         closeError = errors.join("; ") || undefined;
       }
       return {
-        block_ids: blockIds,
-        ...(windowId ? { window_id: windowId } : {}),
-        ...placementMeta,
+        ...result,
         output,
         ...(captureError ? { capture_error: captureError } : {}),
         closed,

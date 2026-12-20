@@ -23,6 +23,7 @@ const bid = (id: string): BlockId => (id.startsWith("block:") ? id : `block:${id
 
 function makeConfig(overrides: Partial<Config> = {}): Config {
   return {
+    maxPanesPerWindow: 8,
     writeAllowlist: [],
     unblockMethods: [],
     allowLua: false,
@@ -130,7 +131,7 @@ class StubRex {
   }
 }
 
-test("1 agent: split down, halve each row, then overflow at four helpers", () => {
+test("1 agent: split down, halve each row, then keep splitting past the first four helpers", () => {
   const rects = {
     agent: [0, 0, 1, 1],
     h1: [1, 0, 0.5, 1],
@@ -205,19 +206,13 @@ test("1 agent: split down, halve each row, then overflow at four helpers", () =>
     const ownedBlocks = ownedMap(
       Object.fromEntries(ids.slice(1).map((id) => [id, { role: "helper" as const }])),
     );
-    const overflowView = viewWith([makeWindow("main", ids, rects)]);
-    assert.deepEqual(
-      plan(overflowView, { anchorBlock: bid("agent"), ownedBlocks, task: "implant" }),
-      { kind: "new-window", windowLabel: "implant Runners", parentBlock: bid("agent") },
-    );
-    assert.deepEqual(
-      plan(overflowView, { anchorBlock: bid("agent"), ownedBlocks }),
-      { kind: "new-window", windowLabel: "main Runners", parentBlock: bid("agent") },
-    );
+    const view = viewWith([makeWindow("main", ids, rects)]);
+    assert.equal(plan(view, { anchorBlock: bid("agent"), ownedBlocks }).kind, "split");
+    assert.equal(plan(view, { ownedBlocks }).kind, "split");
   }
 });
 
-test("2 agents: independent per-agent helper caps, parentBlock and geometric helper matching", () => {
+test("2 agents: preferred helper layout, parentBlock and geometric helper matching", () => {
   const twoAgents = viewWith([makeWindow("main", ["a", "b"])]);
   assert.deepEqual(plan(twoAgents, { anchorBlock: bid("a") }), {
     kind: "split",
@@ -267,9 +262,8 @@ test("2 agents: independent per-agent helper caps, parentBlock and geometric hel
     plan(viewWith([makeWindow("main", ["a", "b", "h1", "h2"])]), {
       anchorBlock: bid("a"),
       ownedBlocks: aFull,
-      task: "check",
     }),
-    { kind: "new-window", windowLabel: "check Runners", parentBlock: bid("a") },
+    { kind: "split", windowLabel: "main", anchor: bid("a"), direction: "right", parentBlock: bid("a") },
   );
 
   const geoView = viewWith([
@@ -309,7 +303,7 @@ test("2 agents: independent per-agent helper caps, parentBlock and geometric hel
   );
 });
 
-test("3-4 agents: one helper below the calling agent max, other agents' helpers do not count", () => {
+test("3-4 agents: first helper below the calling agent, then split available space", () => {
   for (const ids of [
     ["a", "b", "c"],
     ["a", "b", "c", "d"],
@@ -327,8 +321,8 @@ test("3-4 agents: one helper below the calling agent max, other agents' helpers 
     );
     const ownedBlocks = ownedMap({ h: { role: "helper", parentBlock: "a" } });
     assert.deepEqual(
-      plan(viewWith([makeWindow("main", [...ids, "h"])]), { anchorBlock: bid("a"), ownedBlocks, task: "x" }),
-      { kind: "new-window", windowLabel: "x Runners", parentBlock: bid("a") },
+      plan(viewWith([makeWindow("main", [...ids, "h"])]), { anchorBlock: bid("a"), ownedBlocks }),
+      { kind: "split", windowLabel: "main", anchor: bid("a"), direction: "right", parentBlock: bid("a") },
     );
   }
 
@@ -355,196 +349,133 @@ test("3-4 agents: one helper below the calling agent max, other agents' helpers 
   );
 });
 
-test("5+ agents overflow directly to a supportive Runners tab", () => {
-  for (const ids of [
-    ["a", "b", "c", "d", "e"],
-    ["a", "b", "c", "d", "e", "f"],
-  ]) {
-    assert.deepEqual(
-      plan(viewWith([makeWindow("main", ids)]), { anchorBlock: bid("a"), task: "big" }),
-      { kind: "new-window", windowLabel: "big Runners", parentBlock: bid("a") },
-    );
+const eight = Array.from({ length: 8 }, (_, i) => `b${i + 1}`);
+
+test("unanchored placement prefers the active main window and its focused agent", () => {
+  const other = makeWindow("other", ["other"]);
+  const main = { ...makeWindow("main", ["a", "b"]), focused_block_id: "block:b" };
+  const view = { ...viewWith([other, main]), active_window_id: main.window_id };
+  assert.deepEqual(plan(view), {
+    kind: "split", anchor: bid("b"), direction: "below", ratio: 35, parentBlock: bid("b"), windowLabel: "main",
+  });
+  const anchored = plan(view, { anchorBlock: bid("other") });
+  assert.ok(anchored.kind === "split" && anchored.windowLabel === "other");
+  assert.deepEqual(plan(view, { anchorBlock: bid("missing") }), plan(view));
+  assert.deepEqual(plan(view, { explicitSplit: "above", explicitRatio: 22 }), {
+    kind: "split", anchor: bid("b"), direction: "above", ratio: 22, parentBlock: bid("b"), windowLabel: "main",
+  });
+});
+
+test("Runners tabs never take new main work even when active or explicitly anchored", () => {
+  const legacy = makeWindow("  old RUNNERS 2 ", ["r"]);
+  const main = makeWindow("main", ["a"]);
+  const view = viewWith([legacy, main]);
+  for (const extra of [{}, { anchorBlock: bid("r"), explicitSplit: "left" as const }, { role: "agent" as const }]) {
+    const result = plan(view, extra);
+    assert.ok(result.kind === "split");
+    assert.equal(result.anchor, bid("a"));
+  }
+  for (const windows of [[], [legacy]]) {
+    assert.deepEqual(plan(viewWith(windows)), { kind: "new-window", windowLabel: "work" });
   }
 });
 
-test("explicit split with an anchor overrides placement planning", () => {
-  const view = viewWith([makeWindow("Window e4eb3156", ["a", "b", "c", "d", "e"])]);
-  assert.deepEqual(
-    plan(view, { anchorBlock: bid("a"), explicitSplit: "left", explicitRatio: 22 }),
-    { kind: "split", anchor: bid("a"), direction: "left", ratio: 22, parentBlock: bid("a") },
-  );
-  const noRatio = plan(view, { anchorBlock: bid("a"), explicitSplit: "above" });
-  assert.deepEqual(noRatio, {
-    kind: "split",
-    anchor: bid("a"),
-    direction: "above",
-    parentBlock: bid("a"),
-  });
-  assert.equal("ratio" in noRatio, false);
-  assert.equal("windowLabel" in noRatio, false);
-
-  assert.deepEqual(plan(viewWith([], "work"), { explicitSplit: "right", explicitRatio: 30 }), {
-    kind: "new-window",
-    windowLabel: "work Runners",
-  });
+test("eight panes fill a window even with an explicit split, and other main windows take priority over overflow", () => {
+  const full = makeWindow("full", eight);
+  for (const extra of [{}, { anchorBlock: bid("b1"), explicitSplit: "left" as const }, { overflow: true }]) {
+    assert.deepEqual(plan(viewWith([full]), extra), { kind: "full" });
+    const room = makeWindow("room", eight.slice(1));
+    const result = plan(viewWith([full, room]), extra);
+    assert.ok(result.kind === "split");
+    assert.equal(result.windowLabel, "room");
+    assert.notEqual(result.anchor, bid("b1"));
+  }
 });
 
-test("overflow tab naming falls back through task, non-generic window, session label, and block label", () => {
-  assert.deepEqual(plan(viewWith([], "work"), { blockLabel: "pane" }), {
-    kind: "new-window",
-    windowLabel: "work Runners",
-  });
-  assert.deepEqual(plan(viewWith([], "work"), { task: "deploy", blockLabel: "pane" }), {
-    kind: "new-window",
-    windowLabel: "deploy Runners",
-  });
-  assert.deepEqual(plan(viewWith([], "work"), { task: "deploy Runners", blockLabel: "pane" }), {
-    kind: "new-window",
-    windowLabel: "deploy Runners",
-  });
-  assert.deepEqual(plan(viewWith([], "Window e4eb3156"), { blockLabel: "unit-tests" }), {
-    kind: "new-window",
-    windowLabel: "unit-tests Runners",
-  });
-  assert.deepEqual(plan(viewWith([], "   "), { blockLabel: "lint" }), {
-    kind: "new-window",
-    windowLabel: "lint Runners",
-  });
-  assert.deepEqual(
-    plan(viewWith([makeWindow("main", ["other"])], "work"), { anchorBlock: bid("missing") }),
-    { kind: "new-window", windowLabel: "work Runners", parentBlock: bid("missing") },
-  );
-
-  const genericOverflow = plan(
-    viewWith([makeWindow("Window e4eb3156", ["a", "b", "c", "d", "e"])], "work"),
-    { anchorBlock: bid("a") },
-  );
-  assert.deepEqual(genericOverflow, {
-    kind: "new-window",
-    windowLabel: "work Runners",
-    parentBlock: bid("a"),
-  });
-
-  const inRunners = viewWith([
-    makeWindow("implant Runners", ["r1", "r2"], {
-      r1: [0, 0, 1, 1],
-      r2: [0, 0, 2, 1],
-    }),
-  ]);
-  assert.deepEqual(plan(inRunners, { anchorBlock: bid("r1") }), {
-    kind: "split",
-    anchor: bid("r2"),
-    direction: "right",
-    parentBlock: bid("r1"),
-    windowLabel: "implant Runners",
-  });
+test("the configured limit applies to both main and Runners screens", () => {
+  for (const overflow of [false, true]) {
+    const view = viewWith([makeWindow("work", ["a", "b"])]);
+    assert.deepEqual(plan(view, { maxPanesPerWindow: 2, overflow }), { kind: "full" });
+    assert.equal(plan(view, { maxPanesPerWindow: 3, overflow }).kind, "split");
+  }
 });
 
-test("supportive Runners tabs split the largest pane, pack 8 panes, and spill into numbered tabs", () => {
-  const wide = viewWith([
-    makeWindow("build Runners", ["b1", "b2"], {
-      b1: [0, 0, 4, 1],
-      b2: [0, 0, 1, 2],
-    }),
+test("Runners splits the largest pane along its longer dimension", () => {
+  for (const [width, height, direction] of [[4, 1, "right"], [1, 4, "below"]] as const) {
+    const view = viewWith([makeWindow("work Runners", ["a", "b"], { b: [0, 0, width, height] })]);
+    assert.deepEqual(plan(view, { overflow: true, explicitRatio: 30 }), {
+      kind: "split", anchor: bid("b"), direction, ratio: 30, windowLabel: "work Runners",
+    });
+  }
+});
+
+test("only overflow helpers can create numbered Runners sessions, with independent ownership", async (t) => {
+  const owned = tempOwnership(t);
+  const rex = new StubRex((args) => {
+    if (args.includes("session.view")) {
+      return args.includes("session:r") ? viewWith([makeWindow("work Runners", eight)], "work Runners")
+        : viewWith([makeWindow("custom", eight)]);
+    }
+    if (args[0] === "ls") return { sessions: [{ session_id: "session:r", label: "work Runners" }] };
+    if (args[0] === "new") return { session_id: "session:r2", initial_windows: [{ block_ids: ["block:fresh"] }] };
+    if (args.includes("session.set_block_label")) return null;
+    throw new Error(args.join(" "));
+  });
+  const lifecycle = new Lifecycle({ rex: rex.asRex(), owned, config: makeConfig() });
+  const req = { command: ["make"], label: "build", task: "other", cwd: "/tmp", keepOpen: true };
+  await assert.rejects(lifecycle.run(sid(), { ...req, role: "agent" }), /main session is full/);
+  await assert.rejects(lifecycle.run(sid(), { ...req, command: ["/bin/codex"] }), /main session is full/);
+  await assert.rejects(lifecycle.run(sid(), { ...req, command: ["bash", "-lc", "exec claude"] }), /main session is full/);
+  await assert.rejects(lifecycle.run(sid("r"), req), /reserved/);
+  const run = await lifecycle.run(sid(), req);
+  assert.equal(run.session_id, sid("r2"));
+  assert.equal(owned.has(sid("r2")), true);
+  assert.equal(owned.getBlock(bid("fresh"))?.session, sid("r2"));
+  assert.deepEqual(rex.calls.find((c) => c.args[0] === "new")?.args, [
+    "new", "work Runners 2", "--json", "--window", "work Runners 2", "-c", "/tmp", "--keep-open", "--", "make",
   ]);
-  assert.deepEqual(plan(wide, { task: "build" }), {
-    kind: "split",
-    anchor: bid("b1"),
-    direction: "right",
-    windowLabel: "build Runners",
+});
+
+test("reuse numbered overflow even after the first Runners session disappears", async (t) => {
+  const owned = tempOwnership(t);
+  const rex = new StubRex((args) => {
+    if (args[0] === "ls") return { sessions: [
+      { session_id: "session:other", label: "work Runners archive" },
+      { session_id: "session:r2", label: "work Runners 2" },
+    ] };
+    if (args.includes("session.view")) return args.includes("session:r2")
+      ? viewWith([makeWindow("work Runners 2", ["a"])], "work Runners 2") : viewWith([makeWindow("main", eight)]);
+    if (args[0] === "run" && args.includes("session:r2")) return { block_ids: ["block:fresh"] };
+    throw new Error(args.join(" "));
   });
-  assert.deepEqual(plan(wide, { task: "build", explicitRatio: 30 }), {
-    kind: "split",
-    anchor: bid("b1"),
-    direction: "right",
-    ratio: 30,
-    windowLabel: "build Runners",
+  const config = makeConfig({ writeAllowlist: ["session:r2"] });
+  const lifecycle = new Lifecycle({ rex: rex.asRex(), owned, config });
+  const result = await lifecycle.run(sid(), { command: ["make"], label: "build" });
+  assert.equal(result.session_id, sid("r2"));
+  assert.equal(owned.has(sid("r2")), false);
+  assert.equal(owned.getBlock(bid("fresh"))?.session, sid("r2"));
+});
+
+test("a matching overflow name grants no write permission and cannot bypass protection", async (t) => {
+  const rex = new StubRex((args) => {
+    if (args[0] === "ls") return { sessions: [{ session_id: "session:r", label: "work Runners" }] };
+    if (args.includes("session.view")) return args.includes("session:r")
+      ? viewWith([makeWindow("work Runners", ["a"])], "work Runners") : viewWith([makeWindow("main", eight)]);
+    throw new Error(args.join(" "));
   });
-
-  const tall = viewWith([
-    makeWindow("build Runners", ["b1", "b2"], {
-      b1: [0, 0, 1, 2],
-      b2: [0, 0, 4, 0.25],
-    }),
-  ]);
-  assert.deepEqual(plan(tall, { task: "build" }), {
-    kind: "split",
-    anchor: bid("b1"),
-    direction: "below",
-    windowLabel: "build Runners",
-  });
-
-  const defaultRect = viewWith([makeWindow("  BUILD RUNNERS  ", ["b1"])]);
-  assert.deepEqual(plan(defaultRect, { task: "build" }), {
-    kind: "split",
-    anchor: bid("b1"),
-    direction: "right",
-    windowLabel: "  BUILD RUNNERS  ",
-  });
-
-  const seven = Array.from({ length: 7 }, (_, i) => `b${i + 1}`);
-  assert.deepEqual(plan(viewWith([makeWindow("build Runners", seven)]), { task: "build" }), {
-    kind: "split",
-    anchor: bid("b1"),
-    direction: "right",
-    windowLabel: "build Runners",
-  });
-
-  const eight = Array.from({ length: 8 }, (_, i) => `b${i + 1}`);
-  assert.deepEqual(plan(viewWith([makeWindow("build Runners", eight)]), { task: "build" }), {
-    kind: "new-window",
-    windowLabel: "build Runners 2",
-  });
-
-  assert.deepEqual(
-    plan(
-      viewWith([
-        makeWindow("build Runners", eight),
-        makeWindow("build Runners 2", ["b1", "b2"], {
-          b1: [0, 0, 1, 1],
-          b2: [0, 0, 3, 1],
-        }),
-      ]),
-      { task: "build", anchorBlock: bid("overflow") },
-    ),
-    {
-      kind: "split",
-      anchor: bid("b2"),
-      direction: "right",
-      parentBlock: bid("overflow"),
-      windowLabel: "build Runners 2",
-    },
-  );
-
-  assert.deepEqual(
-    plan(
-      viewWith([
-        makeWindow("build Runners", []),
-        makeWindow("build Runners 2", ["b1"]),
-      ]),
-      { task: "build" },
-    ),
-    {
-      kind: "split",
-      anchor: bid("b1"),
-      direction: "right",
-      windowLabel: "build Runners 2",
-    },
-  );
-
-  assert.deepEqual(
-    plan(viewWith([makeWindow("build Runners", []), makeWindow("build Runners 2", [])]), {
-      task: "build",
-    }),
-    { kind: "new-window", windowLabel: "build Runners 3" },
-  );
+  const owned = tempOwnership(t);
+  const req = { command: ["true"], label: "ok" };
+  await assert.rejects(new Lifecycle({ rex: rex.asRex(), owned, config: makeConfig() }).run(sid(), req), /write-session/);
+  owned.add(sid("r"));
+  const config = makeConfig({ protectedSessionLabels: ["work Runners"] });
+  await assert.rejects(new Lifecycle({ rex: rex.asRex(), owned, config }).run(sid(), req), /protected-session/);
 });
 
 test("rexWindowNewArgs builds focus-free window new commands", () => {
   assert.deepEqual(
-    rexWindowNewArgs({ session: "session:s", windowLabel: "work Runners", command: ["make", "test"] }),
+    rexWindowNewArgs({ session: "session:s", windowLabel: "work", command: ["make", "test"] }),
     [
-      "window", "new", "-s", "session:s", "work Runners",
+      "window", "new", "-s", "session:s", "work",
       "--focus=false", "--json",
       "--", "make", "test",
     ],
@@ -586,6 +517,7 @@ test("Lifecycle.run uses rex run --split for splits and rex window new plus rela
     keepOpen: true,
   });
   assert.deepEqual(splitOutcome, {
+    session_id: sid(),
     block_ids: [bid("new")],
     window_id: "window:w1",
     window_label: "main",
@@ -607,6 +539,7 @@ test("Lifecycle.run uses rex run --split for splits and rex window new plus rela
 
   const explicitOwned = tempOwnership(t);
   const explicitRex = new StubRex((args) => {
+    if (args.includes("session.view")) return splitView;
     if (args[0] === "run") return { block_ids: ["block:explicit"], window_id: "window:w1" };
     throw new Error(`unexpected ${args.join(" ")}`);
   });
@@ -622,15 +555,15 @@ test("Lifecycle.run uses rex run --split for splits and rex window new plus rela
     split: "below",
     ratio: 25,
   });
-  assert.equal(explicitRex.calls.length, 1);
-  assert.deepEqual(explicitRex.calls[0]!.args, [
+  assert.equal(explicitRex.calls.length, 2);
+  assert.deepEqual(explicitRex.calls[1]!.args, [
     "run", "--json", "--focus=false", "-s", "session:s",
     "-b", "block:anchor", "--split=below", "--ratio", "25",
     "--label", "pinned", "--", "echo", "hi",
   ]);
   assert.equal(explicitOutcome.split, "below");
   assert.equal(explicitOutcome.anchor_block, bid("anchor"));
-  assert.equal("window_label" in explicitOutcome, false);
+  assert.equal(explicitOutcome.window_label, "main");
 
   const tabOwned = tempOwnership(t);
   const tabRex = new StubRex((args, opts) => {
@@ -653,14 +586,15 @@ test("Lifecycle.run uses rex run --split for splits and rex window new plus rela
     task: "tests",
   });
   assert.deepEqual(tabOutcome, {
+    session_id: sid(),
     block_ids: [bid("win1"), bid("win2")],
     window_id: "window:w2",
-    window_label: "tests Runners",
+    window_label: "work",
     closed: false,
   });
   assert.equal(tabRex.calls.length, 4);
   assert.deepEqual(tabRex.calls[1]!.args, [
-    "window", "new", "-s", "session:s", "tests Runners",
+    "window", "new", "-s", "session:s", "work",
     "--focus=false", "--json", "--", "echo", "hi",
   ]);
   const labelCalls = tabRex.calls.slice(2);
@@ -698,7 +632,7 @@ test("Lifecycle.run uses rex run --split for splits and rex window new plus rela
     command: ["true"],
     label: "short-lived",
   });
-  assert.equal(failingOutcome.window_label, "work Runners");
+  assert.equal(failingOutcome.window_label, "work");
   assert.deepEqual(failingOutcome.block_ids, [bid("gone")]);
 });
 
@@ -710,7 +644,7 @@ test("callerContext auto-anchors only in its own session", async (t) => {
       if (session === "session:caller") {
         return viewWith([makeWindow("main", ["me"])], "caller-label");
       }
-      return { session_id: "session:other", label: "other-work", windows: [] };
+      return { session_id: "session:other", label: "other-work" };
     }
     if (args[0] === "run") return { block_ids: ["block:new1"], window_id: "window:w1" };
     if (args[0] === "window" && args[1] === "new") {
@@ -737,11 +671,11 @@ test("callerContext auto-anchors only in its own session", async (t) => {
   assert.equal(owned.getBlock(bid("new1"))?.parentBlock, bid("me"));
 
   const otherSession = await lifecycle.run(sid("other"), { command: ["echo"], label: "other-child" });
-  assert.equal(otherSession.window_label, "other-work Runners");
+  assert.equal(otherSession.window_label, "other-work");
   assert.equal("split" in otherSession, false);
   const windowNewCalls = rex.calls.filter((c) => c.args[0] === "window" && c.args[1] === "new");
   assert.equal(windowNewCalls.length, 1);
-  assert.equal(windowNewCalls[0]!.args.includes("other-work Runners"), true);
+  assert.equal(windowNewCalls[0]!.args.includes("other-work"), true);
   assert.equal(windowNewCalls[0]!.args.includes("-b"), false);
   assert.equal(owned.getBlock(bid("new2"))?.parentBlock, undefined);
 });

@@ -106,12 +106,17 @@ async function refused(name: string, tool: ToolName, args: Record<string, unknow
 
 const label = `rex-mcp-test-${Math.random().toString(36).slice(2, 8)}`;
 let sessionId: string | undefined;
+let overflowId: string | undefined;
 let cleanupCliOk = false;
 let cleanupCliDetail = "";
 
 try {
   await client.connect(transport);
-  const listed = (await client.listTools()).tools.map((t) => t.name).sort();
+  const instructions = client.getInstructions() ?? "";
+  assert(instructions.includes("<project> Runners") && instructions.includes("without an anchor"), "server explains placement");
+  const { tools } = await client.listTools();
+  assert(tools.find((t) => t.name === "rex_run")?.description?.includes("role=agent"), "rex_run describes agent placement");
+  const listed = tools.map((t) => t.name).sort();
   assert(JSON.stringify(listed) === JSON.stringify([...TOOLS].sort()), `server lists exactly the 18 tools, got ${listed.join(",")}`);
 
   let blockId = "";
@@ -125,6 +130,7 @@ try {
 
   await check("rex_status", async () => {
     const s = await call("rex_status");
+    assert(s.policy.maxPanesPerWindow === 8, "status reports the pane limit");
     assert(s.version.rex_version, "status reports rex_version");
     assert(s.owned.includes(sessionId), "status lists the test session as owned");
     assert(s.policy.allowLua === false && s.policy.allowClientActions === false, "status reports default policy flags");
@@ -186,13 +192,10 @@ try {
     exitBlock = run.block_ids[0];
     assert(exitBlock?.startsWith("block:"), "run returns the new block ID");
     assert(run.closed === false, "a run without wait_seconds does not close the block");
-    assert(run.window_label === `${label} Runners`, `unanchored run opens named Runners tab, got ${JSON.stringify(run)}`);
+    assert(run.session_id === sessionId && run.window_label === "main" && run.anchor_block === blockId &&
+      run.split === "right", `unanchored run splits main, got ${JSON.stringify(run)}`);
     const windowsAfterFirst = (await call("rex_list", { kind: "windows", session: sessionId })).windows;
-    assert(
-      windowsAfterFirst.some((w: any) => w.label === `${label} Runners`) &&
-        !windowsAfterFirst.some((w: any) => /^Window [0-9a-f]{6,}$/i.test(w.label ?? "")),
-      `expected named Runners tab with no Window hash, got ${JSON.stringify(windowsAfterFirst)}`,
-    );
+    assert(windowsAfterFirst.length === 1 && windowsAfterFirst[0].label === "main", "unanchored run kept one main window");
     const waited = await call("rex_run", {
       session: sessionId, command: ["sh", "-c", "echo KEPT_MARKER; exit 5"], keep_open: true, wait_seconds: 15, label: "kept-run",
     });
@@ -202,7 +205,7 @@ try {
     const windowsAfterSecond = (await call("rex_list", { kind: "windows", session: sessionId })).windows;
     assert(
       windowsAfterSecond.length === windowsAfterFirst.length,
-      `second unanchored run should reuse Runners tab (${windowsAfterFirst.length} -> ${windowsAfterSecond.length})`,
+      `second unanchored run should split the main window (${windowsAfterFirst.length} -> ${windowsAfterSecond.length})`,
     );
     const windowsBefore = windowsAfterSecond.length;
     const auto = await call("rex_run", {
@@ -222,6 +225,36 @@ try {
     const splitBlocks = await call("rex_list", { kind: "blocks", session: sessionId });
     assert(splitBlocks.blocks.some((b: any) => b.block_id === blockId), "split auto-close leaves the anchor block");
     assert(!splitBlocks.blocks.some((b: any) => b.block_id === split.block_ids[0]), "split block is gone");
+    const fill = await Promise.all(Array.from({ length: 5 }, (_, i) => call("rex_run", {
+      session: sessionId, command: ["sleep", "45"], label: `fill-${i}`, role: i === 0 ? "agent" : "helper",
+    })));
+    assert(fill.every((r) => r.session_id === sessionId && r.split), "concurrent runs fill the main screen");
+    const full = await call("rex_list", { kind: "blocks", session: sessionId });
+    assert(full.blocks.length === 8, "main has eight panes");
+    const agent = await raw("rex_run", { session: sessionId, label: "chat", role: "agent", command: ["true"] });
+    assert(agent.isError && agent.text.includes("main session is full"), "agent stays out of Runners");
+
+    const overflow = await call("rex_run", {
+      session: sessionId, label: "spill", task: "unrelated", command: ["sleep", "45"], split: "left", anchor_block: blockId,
+    });
+    overflowId = overflow.session_id;
+    assert(overflowId && overflowId !== sessionId, "overflow has its own session ID");
+    const runner = await call("rex_session_view", { session: overflowId });
+    assert(runner.label === `${label} Runners` && runner.windows.length === 1, "overflow uses the project session name");
+    const extra = await call("rex_run", {
+      session: sessionId, label: "extra", command: ["echo", "OVERFLOW_OK"], wait_seconds: 10,
+    });
+    assert(extra.session_id === overflowId && extra.anchor_block === overflow.block_ids[0] &&
+      extra.closed && extra.output.includes("OVERFLOW_OK"), "overflow reuses Runners and waits, captures and closes there");
+    await call("rex_block_close", { session: sessionId, block: fill.pop().block_ids[0] });
+    const refill = await call("rex_run", { session: sessionId, label: "refill", command: ["true"], wait_seconds: 10 });
+    assert(refill.session_id === sessionId && refill.split && refill.closed, "a freed main slot beats existing Runners");
+    const direct = await raw("rex_run", { session: overflowId, label: "direct", command: ["true"] });
+    assert(direct.isError && direct.text.includes("reserved"), "direct Runners targeting refused");
+    await call("rex_session_kill", { session: overflowId });
+    overflowId = undefined;
+    for (const r of fill) await call("rex_block_close", { session: sessionId, block: r.block_ids[0] });
+
     const hung = await call("rex_run", { session: sessionId, command: ["sleep", "30"], wait_seconds: 2, label: "still-running" });
     assert(hung.wait.timed_out === true && hung.closed === false, `a timed-out run stays open, got ${JSON.stringify(hung)}`);
     const timedClose = await call("rex_run", {
@@ -279,6 +312,16 @@ try {
   });
 
   await check("rex_api_call", async () => {
+    for (const args of [{ label }, { label: `${label} Runners` }, { label: "new", window: "Runners 2" }]) {
+      const result = await raw("rex_session_create", args);
+      assert(result.isError && result.text.startsWith("policy:"), "duplicate and reserved names refused");
+    }
+    const rename = await raw("rex_api_call", { session: sessionId, method: "session.set_label", args: { label: `${label} Runners` } });
+    assert(rename.isError && rename.text.includes("reserved"), "raw rename cannot create Runners");
+    const create = await raw("rex_api_call", { method: "session.create", args: { label: `${label} Runners` } });
+    assert(create.isError && create.text.includes("reserved"), "raw session.create cannot create Runners");
+    const bypass = await raw("rex_api_call", { session: sessionId, method: "session.new_split" });
+    assert(bypass.isError && bypass.text.includes("placement"), "raw split cannot bypass placement");
     const view = await call("rex_api_call", { method: "session.view", session: sessionId });
     assert(view.session_id === sessionId, "read call returns the test session view");
     await call("rex_api_call", { method: "session.set_block_label", args: { session_id: sessionId, block_id: blockId, label: "relabeled" } });
@@ -369,9 +412,10 @@ try {
   failures.set("setup", (err as Error).message);
 } finally {
   await client.close().catch(() => {});
-  if (sessionId) {
+  for (const id of [overflowId, sessionId]) {
+    if (!id) continue;
     try {
-      execFileSync("rex", ["kill", sessionId], { env });
+      execFileSync("rex", ["kill", id], { env });
     } catch {}
   }
   rmSync(stateDir, { recursive: true, force: true });
@@ -379,7 +423,7 @@ try {
 
 const after = snapshot(preexisting);
 const snapshotOk = JSON.stringify(after) === JSON.stringify(before);
-const leftovers = rexJson<{ sessions: { label: string }[] }>("ls", "--json").sessions.filter((s) => s.label === label);
+const leftovers = rexJson<{ sessions: { label: string }[] }>("ls", "--json").sessions.filter((s) => s.label === label || s.label.startsWith(`${label} Runners`));
 
 for (const tool of TOOLS) {
   const failure = failures.get(tool);

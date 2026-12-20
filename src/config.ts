@@ -3,10 +3,12 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
+export const DEFAULT_MAX_PANES = 8;
 export const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 const ConfigSchema = z
   .object({
+    maxPanesPerWindow: z.number().int().positive().default(DEFAULT_MAX_PANES),
     writeAllowlist: z.array(z.string()).default([]),
     unblockMethods: z.array(z.string()).default([]),
     allowLua: z.boolean().default(false),

@@ -1,4 +1,5 @@
 {
+  "maxPanesPerWindow": 8,
   "writeAllowlist": [],
   "unblockMethods": [],
   "allowLua": false,

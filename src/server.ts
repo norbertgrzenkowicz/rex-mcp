@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { BlockId } from "./ids.js";
-import { decide, type Rule, type SessionRef } from "./policy.js";
+import { decide, placementInstructions, type Rule, type SessionRef } from "./policy.js";
 import { RexError } from "./rex.js";
 import { resolveTarget, tools, type Core, type Ctx } from "./tools.js";
 
@@ -10,7 +10,9 @@ class PolicyError extends Error {}
 const text = (t: string, isError = false): CallToolResult => ({ content: [{ type: "text", text: t }], isError });
 
 export function buildServer(core: Core): McpServer {
-  const server = new McpServer({ name: "rex-mcp", version: "0.1.0" });
+  const server = new McpServer({ name: "rex-mcp", version: "0.1.0" }, {
+    instructions: `${placementInstructions} Each window holds up to ${core.config.maxPanesPerWindow} tiled panes.`,
+  });
 
   const authorize = (rule: Rule, sessions: readonly SessionRef[], method?: string, block?: BlockId) => {
     const d = decide({

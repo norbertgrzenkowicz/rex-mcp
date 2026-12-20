@@ -2,6 +2,22 @@ import type { Config } from "./config.js";
 import type { BlockId, SessionId } from "./ids.js";
 import type { OwnershipSnapshot } from "./ownership.js";
 
+export function isRunnersLabel(label: string): boolean {
+  return /(?:^|\s)Runners(?:\s+\d+)?$/i.test(label.trim());
+}
+
+export function requireMainLabel(label: string): void {
+  if (isRunnersLabel(label)) {
+    throw new Error("policy: Runners is reserved for overflow tasks. Target the main <project> session with rex_run.");
+  }
+}
+
+export const placementInstructions =
+  "Use rex_list to find the main <project> session. Create it with rex_session_create only if absent. " +
+  "Keep coding-agent conversations there, never in <project> Runners. Use rex_run with role=agent for conversations. " +
+  "rex_run splits the main screen first, even without an anchor, up to the pane limit in rex_status. " +
+  "Only overflow tasks use the separate <project> Runners session. Always target <project> and let rex_run route overflow.";
+
 /** Always refused, even if the label is removed from config or the session is owned. */
 export const HARD_PROTECTED_LABELS = ["wispy-fjord"] as const;
 export const PROTECTED_TMUX_SESSION = "claude-rc";
@@ -20,7 +36,7 @@ export type Access =
   | "kill-session"
   | "client"
   | "lua";
-export type Rule = Access | "blocked" | "unblocked";
+export type Rule = Access | "placement" | "blocked" | "unblocked";
 
 export interface SessionRef {
   readonly id: SessionId;
@@ -57,6 +73,8 @@ export function decide(input: PolicyInput): Decision {
     }
   }
   switch (rule) {
+    case "placement":
+      return { allowed: false, rule, reason: "use rex_run to place new panes within capacity" };
     case "unblocked":
       return ALLOW;
     case "blocked":

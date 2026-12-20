@@ -34,6 +34,8 @@ export const READ_BLOCK_METHODS = new Set([
   "clipboard_read",
 ]);
 
+const PANE_CREATION = new Set(["session.new_block", "session.new_layer", "session.new_split", "session.new_window"]);
+
 const BLOCKED = [
   "server.stop",
   "server.tailscale.*",
@@ -52,6 +54,7 @@ const matches = (method: string, pattern: string) =>
   pattern.endsWith(".*") ? method.startsWith(pattern.slice(0, -1)) : method === pattern;
 
 export function classifyMethod(method: string, args: unknown, unblock: readonly string[]): Rule {
+  if (PANE_CREATION.has(method)) return "placement";
   if (BLOCKED.some((p) => matches(method, p))) {
     return unblock.some((p) => matches(method, p)) ? "unblocked" : "blocked";
   }

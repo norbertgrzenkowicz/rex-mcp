@@ -102,6 +102,7 @@ class FakeEvents {
 
 function makeConfig(overrides: Partial<Config> = {}): Config {
   return {
+    maxPanesPerWindow: 8,
     writeAllowlist: [],
     unblockMethods: [],
     allowLua: false,
@@ -224,14 +225,14 @@ function liveBlocksMap(
 const planConfig = { protectedSessionLabels: effectiveProtectedLabels([]), reapGraceMs: 30_000 };
 
 test("rexRunArgs builds create args without --wait and only adds --keep-open when asked", () => {
-  const base = rexRunArgs({ session: "session:s", command: ["make", "test"] });
-  assert.deepEqual(base, ["run", "--json", "--focus=false", "-s", "session:s", "--", "make", "test"]);
+  const base = rexRunArgs({ session: "session:s", block: asBlock("block:a"), split: "left", command: ["make", "test"] });
+  assert.deepEqual(base, ["run", "--json", "--focus=false", "-s", "session:s", "-b", "block:a", "--split=left", "--", "make", "test"]);
   assert.equal(base.includes("--wait"), false);
   assert.equal(base.includes("--keep-open"), false);
 
   const kept = rexRunArgs({
     session: "session:s",
-    block: "block:a",
+    block: asBlock("block:a"),
     cwd: "/tmp",
     split: "right",
     ratio: 30,
@@ -260,6 +261,7 @@ test("an unwaited run records ownership without waiting or closing", async (t) =
     anchorBlock: asBlock("block:anchor"),
   });
   assert.deepEqual(background, {
+    session_id: "session:s",
     block_ids: ["block:b1"],
     window_id: "window:w1",
     window_label: "main",
@@ -1200,7 +1202,7 @@ test("rex_session_create rejects a leading-dash label and records initial blocks
   assert.equal(rejecting.calls.length, 0);
 
   const rex = new FakeRex({
-    json: () => ({
+    json: (args) => args[0] === "ls" ? { sessions: [] } : ({
       session_id: "session:new",
       initial_windows: [{ window_id: "window:w", block_ids: ["block:init"] }],
     }),
@@ -1214,7 +1216,7 @@ test("rex_session_create rejects a leading-dash label and records initial blocks
   assert.equal(created.block_id, "block:init");
   assert.equal(owned.has(asSession("session:new")), true);
   assert.equal(owned.getBlock(asBlock("block:init"))?.reapable, false);
-  assert.deepEqual(rex.calls[0]!.args, ["new", "work", "--json", "--window", "work"]);
+  assert.deepEqual(rex.calls[1]!.args, ["new", "work", "--json", "--window", "work"]);
 
   const rejectingWindow = new FakeRex();
   await assert.rejects(
@@ -1263,6 +1265,7 @@ test("rex_api_call records created sessions and drops closed blocks and destroye
           ],
         };
       }
+      if (args[0] === "ls") return { sessions: [] };
       if (args.includes("session.create")) {
         return {
           session_id: "session:new",
@@ -1275,7 +1278,7 @@ test("rex_api_call records created sessions and drops closed blocks and destroye
   });
 
   const ctx = makeCtx(owned, rex, { target: {} });
-  await callTool("rex_api_call", { method: "session.create", args: {} }, ctx);
+  await callTool("rex_api_call", { method: "session.create", args: { label: "new" } }, ctx);
   assert.equal(owned.has(asSession("session:new")), true);
   assert.equal(owned.getBlock(asBlock("block:init"))?.reapable, false);
 

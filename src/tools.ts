@@ -5,7 +5,7 @@ import { parseBlockId, parseSessionId, type BlockId, type SessionId } from "./id
 import { captureAt, type Lifecycle } from "./lifecycle.js";
 import { classifyBlockMethod, classifyMethod } from "./methods.js";
 import type { Ownership } from "./ownership.js";
-import { effectiveProtectedLabels, type Access, type Rule, type SessionRef } from "./policy.js";
+import { effectiveProtectedLabels, placementInstructions, requireMainLabel, type Access, type Rule, type SessionRef } from "./policy.js";
 import type { RexCli } from "./rex.js";
 
 export interface Core {
@@ -95,6 +95,29 @@ async function listLiveSessions(ctx: Ctx) {
   return sessions.map((s) => ({ ...s, owned: ctx.owned.has(parseSessionId(s.session_id)) }));
 }
 
+const projectLabel = z.string().trim().min(1).describe("Main project name without a Runners suffix");
+
+async function checkProject(ctx: Ctx, label: string, window?: string) {
+  if (label.startsWith("-") || window?.startsWith("-")) throw new Error("input: labels must not start with '-'");
+  requireMainLabel(label);
+  if (window) requireMainLabel(window);
+  if (effectiveProtectedLabels(ctx.config.protectedSessionLabels).includes(label.toLowerCase())) {
+    throw new Error(`policy: protected-session: ${label}`);
+  }
+  const { sessions } = await ctx.rex.json<{ sessions?: { label: string }[] }>(["ls", "--json"]);
+  if (sessions?.some((s) => s.label.trim().toLowerCase() === label.toLowerCase())) {
+    throw new Error(`policy: project session ${label} already exists. Use rex_run there.`);
+  }
+}
+
+const initialSession = z.strictObject({
+  label: projectLabel,
+  initial_windows: z.array(z.strictObject({
+    window_label: z.string().trim().optional(),
+    layout: z.strictObject({ block: z.unknown() }),
+  })).max(1).nullish(),
+});
+
 const session = z.string().describe("Session label or ID");
 const block = z.string().describe("Block label, ID, or ID suffix");
 const command = z.array(z.string()).min(1).describe("Program and arguments, one word per element");
@@ -119,6 +142,7 @@ export const tools: Tool[] = [
         blocks: ctx.owned.listBlocks(),
         ...(ctx.lifecycle.lastSweep ? { last_sweep: ctx.lifecycle.lastSweep } : {}),
         policy: {
+          maxPanesPerWindow: ctx.config.maxPanesPerWindow,
           writeAllowlist,
           unblockMethods,
           allowLua,
@@ -132,7 +156,7 @@ export const tools: Tool[] = [
   }),
   tool({
     name: "rex_list",
-    description: "List sessions, windows, blocks, or clients. `session` is required for windows and blocks.",
+    description: "List sessions, windows, blocks, or clients. Find the main <project> session before creating one. Supply session for windows or blocks.",
     access: "read",
     input: { kind: z.enum(["sessions", "windows", "blocks", "clients"]), session: session.optional() },
     async handler({ kind }, ctx) {
@@ -213,17 +237,22 @@ export const tools: Tool[] = [
   tool({
     name: "rex_run",
     description:
-      "Run a command in a new block in a new pane. Takes a required short human-readable `label`. Pane-first placement: with 1 agent in the tab, fill a 2×2 grid on the right (up to 4 helpers); with 2 agents, split below each agent then beside its helper (up to 2 helpers per agent); with 3-4 agents, split below the calling agent (1 helper max); overflow, an unanchored call, or a call from a Runners tab goes into a supportive `<Task> Runners` tab (up to 8 panes per tab, then `<Task> Runners 2`, ...). `task` names that overflow tab; it defaults to the current tab label or session label. An explicit `split` with an anchor overrides placement. Never takes focus. With `wait_seconds`, wait until the command exits, return its screen as `output`, and close the block; Rex closes a window whose last block closed. That is the default for a one-off command. Set `keep_open` true to leave the block up after it exits, for a dev server or an interactive agent. If the wait times out, the program is still running and the block stays open unless `close_on_timeout` is true; close it with rex_block_close if you are done with it. Without `wait_seconds` the call returns once the block exists and does not close it. Rex closes that block when the program exits, unless `keep_open` is true. Nothing is closed for being idle. A long-lived program closes its own block when it finishes by running `rex-mcp close` (see the README). That command refuses wispy-fjord, tmux session claude-rc, and claude --remote-control.",
+      "Run a command in a new pane. " + placementInstructions +
+      " Give each pane a short label. An explicit split sets direction within capacity. No focus change. " +
+      "Returns the actual session_id and block_ids. Use those IDs for follow-up calls. " +
+      "With wait_seconds, capture output and close the pane on exit. A timeout leaves it running unless close_on_timeout is true. " +
+      "Without wait_seconds, return immediately. Set keep_open to retain the pane after exit. Idle panes stay open.",
     access: "write-session",
     input: {
-      session: session.optional(),
+      session: session.optional().describe("Main <project> session label or ID. Required unless anchor_block identifies it."),
+      role: z.enum(["agent", "helper"]).optional().describe("Use agent for coding conversations, including wrappers. Only helper tasks may overflow."),
       command,
       cwd: z.string().optional(),
       split: z.enum(["right", "left", "above", "below"]).optional(),
       anchor_block: block.optional(),
       ratio: z.number().int().min(1).max(99).optional(),
       label: z.string().trim().min(1).describe("Required short human-readable label for the pane (e.g. 'dev-server', 'unit-tests')"),
-      task: z.string().optional().describe("Task name for '<Task> Runners' overflow tabs; defaults to the current tab or session label"),
+      task: z.string().optional().describe("Legacy task label. Placement always uses the project session name."),
       keep_open: z.boolean().optional(),
       wait_seconds: z.number().positive().max(3600).optional(),
       close_on_timeout: z.boolean().optional(),
@@ -239,6 +268,7 @@ export const tools: Tool[] = [
         ratio: a.ratio,
         label: a.label,
         task: a.task,
+        role: a.role,
         keepOpen: a.keep_open === true,
         waitSeconds: a.wait_seconds,
         closeOnTimeout: a.close_on_timeout,
@@ -250,25 +280,25 @@ export const tools: Tool[] = [
   tool({
     name: "rex_session_create",
     description:
-      "Create a session (rex new). rex-mcp owns it, so it may write to it. Returns its ID and first block ID. The session stays up for as long as its programs do; it is not closed for being idle. Prefer rex_run with wait_seconds for a one-off command, which closes that block when the command exits. A program in this session can close its own block when it finishes by running `rex-mcp close`.",
+      "Create and own the main <project> session with its first pane, optionally running a coding agent. " +
+      "Returns session_id and block_id. Reuse an existing project with rex_run. Runners sessions and windows are reserved for automatic task overflow.",
     access: "create",
     input: {
-      label: z.string().optional(),
+      label: projectLabel,
       cwd: z.string().optional(),
-      window: z.string().optional().describe("Label for the first window"),
+      window: z.string().trim().min(1).optional().describe("First window label, defaults to the project name"),
       command: command.optional(),
     },
     async handler(a, ctx) {
-      if (a.label?.startsWith("-")) throw new Error("input: session label must not start with '-'");
-      if (a.window?.startsWith("-")) throw new Error("input: window label must not start with '-'");
+      await checkProject(ctx, a.label, a.window);
       const windowLabel = a.window ?? a.label;
       const created = await ctx.rex.json<{
         session_id: string;
         initial_windows?: { window_id: string; block_ids: string[] }[];
       }>([
-        "new", ...(a.label ? [a.label] : []), "--json",
+        "new", a.label, "--json",
         ...(a.cwd ? ["-c", a.cwd] : []),
-        ...(windowLabel ? ["--window", windowLabel] : []),
+        "--window", windowLabel,
         ...(a.command ? ["--", ...a.command] : []),
       ]);
       const id = parseSessionId(created.session_id);
@@ -381,7 +411,7 @@ export const tools: Tool[] = [
   tool({
     name: "rex_api_call",
     description:
-      "Call any API method (rex api call). Policy class comes from the method table; writes need an owned or allowlisted session via `session` or args.session_id.",
+      "Call a Rex API method. Writes require an owned or allowlisted session. Use rex_session_create for a new project and rex_run for additional panes. Direct pane creation and Runners naming are reserved.",
     access: "dynamic",
     input: { method: z.string(), args: z.record(z.string(), z.unknown()).optional(), session: session.optional() },
     async handler({ method, args }, ctx) {
@@ -401,6 +431,19 @@ export const tools: Tool[] = [
       const blockId =
         typeof args?.block_id === "string" && args.block_id.startsWith("block:") ? parseBlockId(args.block_id) : undefined;
       ctx.authorize(rule, sessions, method, blockId);
+      if (rule === "create") {
+        const initial = initialSession.parse(args);
+        await checkProject(ctx, initial.label, initial.initial_windows?.[0]?.window_label);
+        args = initial;
+      }
+      if (method === "session.set_label" || method === "session.set_window_label") {
+        for (const [key, value] of Object.entries(args ?? {})) {
+          if (key.toLowerCase() === "label" && typeof value === "string") requireMainLabel(value);
+        }
+        if (method === "session.set_label") {
+          for (const session of sessions) requireMainLabel(session.label);
+        }
+      }
       const result = await ctx.rex.json<{ session_id?: string } | null>(
         ["api", "call", ...(ctx.target.session ? ["-s", ctx.target.session.id] : []), method, "-"],
         { stdin: JSON.stringify(args ?? {}) },

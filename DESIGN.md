@@ -12,7 +12,7 @@ src/stdio.ts        Transport entry, `close`, and `cleanup` subcommands.
 src/server.ts       Builds an McpServer from the tool registry. Knows no transport.
 src/tools.ts        The tool registry: one table of {name, description, input, handler}.
 src/lifecycle.ts    Run creation and waiting, bounded capture, janitor, sweep planning.
-src/placement.ts    Pure pane-first placement planner and `<Task> Runners` tab naming.
+src/placement.ts    Selects a tiled pane or reports that all eligible windows are full.
 src/policy.ts       Pure decisions: may this caller read or write this target?
 src/methods.ts      The API method classification table.
 src/ownership.ts    The sessions and blocks this server created, persisted as per-entity files.
@@ -32,7 +32,8 @@ same core and passes a different transport. No other file changes.
   `block:`, `client:`). Tools accept labels or IDs. The handler turns a label
   into a full ID once (`target.resolve` through `rex api call`) before it calls
   policy.
-- `Config` holds `writeAllowlist: string[]` (session IDs or labels),
+- `Config` holds `maxPanesPerWindow: number` (positive integer, default 8),
+  `writeAllowlist: string[]` (session IDs or labels),
   `unblockMethods: string[]`, `allowLua: boolean`, `allowClientActions:
   boolean`, `stateFile: string`, `rexPath: string`, `server?: string`,
   `protectedSessionLabels: string[]` (extra labels refused on every write,
@@ -77,7 +78,7 @@ Every tool falls into one access kind, recorded in its registry row:
 | --- | --- |
 | `read` | Always allowed. Covers any session. |
 | `write-session` | Allowed only if the target session is owned or allowlisted. |
-| `create` | Always allowed. The created session is added to Ownership. |
+| `create` | Requires a new project label. The created session is added to Ownership. |
 | `close-block` | Allowed for an owned session, or for a recorded block in an allowlisted session. |
 | `kill-session` | Allowed only for an owned session. Allowlisted sessions are never destroyed. |
 | `client` | Allowed only if `allowClientActions`. |
@@ -97,7 +98,13 @@ contains `wispy-fjord` and is case-insensitive.
   methods (`format`, `modes`, `process`, `size`, `title`, `pwd`,
   `program_status`, `input_mode`, `list_dir`, `blob_read`, `clipboard_read`)
   count as read.
-- **Create.** `session.create`.
+- **Create.** `session.create` requires a project label and permits at most
+  one initial window with a single block. Both creation tools reject duplicate
+  project names and reserved Runners session or window names. The same
+  reservation applies to `session.set_label` and `session.set_window_label`.
+- **Placement.** `session.new_split`, `session.new_window`, `session.new_layer`
+  and `session.new_block` must go through `rex_run`. The raw methods are
+  refused even when listed in `unblockMethods`.
 - **Blocked unless listed in `unblockMethods`.** An unblocked method is
   allowed outright and is tagged `unblocked`. A refusal names rule
   `blocked-method`. `server.stop`,
@@ -127,6 +134,34 @@ Every `rex` child is started with `REX_SESSION`, `REX_BLOCK`, `REX_WINDOW` and
 `REX_CLIENT` removed from its environment. If the server is started inside a
 Rex pane, the CLI cannot fall back to that pane's session.
 
+## Placement
+
+Keep coding conversations in the main `<project>` session. The server
+instructions and `rex_run` description share this rule. Set `role: "agent"`
+for conversations, including custom launchers. Recognized agent programs also
+stay in main. Only helper tasks may overflow. The legacy `task` label cannot
+select a destination or grant access.
+
+Each Lifecycle queues pane creation through ownership recording so concurrent
+calls see prior splits. Waiting runs outside the queue. Every call reads
+`session.view`, including explicit splits and unanchored HTTP requests.
+The planner tries an explicit or same-session stdio anchor, the active
+window and then remaining windows. It skips legacy Runners tabs in main.
+An empty session gets a named first window. Each eligible window has a
+`maxPanesPerWindow` limit counting all tiled blocks. The focused agent or
+first available agent anchors an unanchored helper. The first four helpers
+for one agent form a grid on the right. With two to four agents the first
+helper goes below its agent. The largest pane takes further splits when
+the preferred layout fills. An explicit split changes direction within capacity.
+
+When all eligible windows are full, an agent request fails. A helper uses
+the separate `<project> Runners` session, then numbered sessions starting at
+`<project> Runners 2` as each fills. The name comes from the main session.
+New sessions use `rex new` with the command in the first pane. Existing
+overflow sessions require an independent write check. The selected session
+ID governs ownership, wait, capture and close. A free main pane takes
+priority again on the next call.
+
 ## Tools
 
 | Tool | Access | What it does |
@@ -138,8 +173,8 @@ Rex pane, the CLI cannot fall back to that pane's session.
 | `rex_block_info` | read | `rex block inspect` and the terminal `process` method. |
 | `rex_send_text` | write-session | `rex send`, with the text passed on stdin. Optional `enter: true` presses Return afterwards. |
 | `rex_send_keys` | write-session | `rex send-key -- KEY...`. |
-| `rex_run` | write-session | Pane-first command runner. `label` (required, non-empty, no leading `-`) names the pane, and `command` is an argv array. Options are `cwd`, `split`, `anchor_block`, `ratio`, `task`, `keep_open`, `wait_seconds`, `close_on_timeout`, `tail_lines` and `max_bytes`. Without an explicit `split` and anchor, `planPlacement` reads `session.view` and splits inside the calling agent's tab when room remains (1 agent gets up to 4 helpers on the right, 2 agents get up to 2 helpers below each agent, 3 or 4 agents get at most 1 helper below the calling agent). Overflow or unanchored calls go into a named `<Task> Runners` tab via `rex window new` (up to 8 panes per tab, then `<Task> Runners 2`, and so on) and never produce `Window <hex>` names. Every created block is recorded immediately with `reapable: !keep_open` and `role: "helper"`. With `wait_seconds`, the call adds `--keep-open`, waits with `rex wait`, captures output, and closes every created block unless `keep_open` is true (or `close_on_timeout` is false on timeout). Close uses `rex block close` only because Rex closes empty windows itself. |
-| `rex_session_create` | create | `rex new LABEL --json`, with optional `cwd`, `window` (defaults to `label` when set) and `command`. Returns the session ID and the first block ID. Records initial blocks as non-reapable. |
+| `rex_run` | write-session | Takes a short `label` and argv `command`. Options are `role`, `cwd`, `split`, `anchor_block`, `ratio`, `task`, `keep_open`, `wait_seconds`, `close_on_timeout`, `tail_lines` and `max_bytes`. Returns the actual `session_id` and `block_ids`. Records blocks with `reapable: !keep_open` and marks helpers with `role: "helper"`. With `wait_seconds`, adds `--keep-open`, waits, captures output and applies the close rules below. |
+| `rex_session_create` | create | `rex new LABEL --json` with required project `label`, optional `cwd`, `window` (defaults to `label`) and `command`. Returns the session ID and first block ID. Records initial blocks as non-reapable. |
 | `rex_session_kill` | kill-session | `rex kill SESSION_ID` through `Lifecycle.killSession`. Removes it from Ownership and reports `already_gone` when Rex says it is missing. |
 | `rex_block_close` | close-block | `rex block close` through `Lifecycle.closeBlock`. Removes the block from Ownership and reports `already_gone` when Rex says it is missing. |
 | `rex_events_poll` | read | Long-polls EventLog. Options are `cursor` (default 0, the oldest buffered event), `wait_ms` (at most 60000), `session` and `types` filters, and `limit`. `types` matches an event's `type` or a `session_event`'s inner type. |
@@ -228,7 +263,8 @@ twice.
 checks), then `test/integration.ts`. The unit tests need no Rex server. The
 integration test starts `dist/stdio.js` with the SDK `Client` and
 `StdioClientTransport`, creates `rex-mcp-test-<rand>`, runs every tool against
-it, and kills it in `finally`. It checks `close_on_timeout` and that a closed
+it, fills the main screen and checks overflow and return to main. It cleans
+up both sessions. It checks `close_on_timeout` and that a closed
 block leaves `rex_status.blocks`. It runs `rex-mcp cleanup --dry-run` and
 checks a valid JSON report. It snapshots every session that exists before the
 test (session IDs, labels, window and block IDs, labels) before and after, and

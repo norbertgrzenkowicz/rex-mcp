@@ -135,19 +135,51 @@ subscribes to Rex events, wakes on block activity or exit, and backs off while
 the output is idle. `rex_run` creates the block first and then waits with
 `rex wait`, so it never depends on a combined `rex run --wait` result.
 
-## Pane-first placement and naming
+## Project sessions and pane placement
 
-Every `rex_run` call requires a short human-readable `label` (for example `dev-server` or `unit-tests`). Instead of opening an unnamed `Window <hex>` tab for each command, `rex_run` reads `session.view` and places the pane based on the calling tab's layout:
+Use `rex_list` to find the main `<project>` session. If it is absent, call
+`rex_session_create` with the project name as `label`. The first window
+defaults to the same name. Start the first coding conversation there.
+For another conversation, use `rex_run` with `role: "agent"`. A full main
+session returns an error for an agent. Free a main pane before retrying.
 
-- **1 agent in the tab.** Place up to four helpers in a 2×2 grid on the right. Split down once, then split each row in half.
-- **2 agents in the tab.** Split below the calling agent (up to 2 helper panes per agent).
-- **3 or 4 agents in the tab.** At most 1 helper pane directly below the calling agent.
-- **Overflow or no anchor.** Pack into a named `<Task> Runners` tab (up to 8 panes per tab, then `<Task> Runners 2`, and so on) created through `rex window new`. Local stdio agents auto-anchor from `REX_SESSION` and `REX_BLOCK`; unanchored remote calls go straight to `<Task> Runners`.
+Every `rex_run` needs a short pane `label` and an argv `command`. Target
+the main session by name or ID, or supply an `anchor_block` in it.
+For example, to run tests in the existing `shop` project, call `rex_run` with
+
+```json
+{ "session": "shop", "label": "tests", "command": ["npm", "test"], "wait_seconds": 60 }
+```
+
+1. Rex MCP splits a tiled pane in the main session, including for unanchored
+   HTTP calls. It prefers the anchor's window, then the active window and
+   then any other main window with room. Local stdio can use `REX_BLOCK`
+   when `REX_SESSION` matches the target. An explicit `split` sets direction
+   within the same limit. Each window holds up to **8 tiled panes** by default,
+   counting agents and helpers together.
+2. With one agent, the first four helpers form a grid on the right. With two
+   to four agents, helpers start below their agent. Once the preferred layout
+   fills, Rex MCP splits the largest pane until the screen is full.
+3. Only a helper that cannot fit goes to the separate `<project> Runners`
+   session. Rex MCP creates it on demand, splits there up to the same limit,
+   then uses `<project> Runners 2` and so on. It checks main space on every
+   call. The legacy `task` argument has no effect on the destination.
+   Use the returned `session_id` and `block_ids` for follow-up calls.
+
+Use `role: "agent"` even for custom launchers and shell wrappers. Rex MCP
+also recognizes common agent commands such as `claude`, `codex` and
+`opencode`. Other commands default to helper tasks.
+
+The server reserves Runners names for automatic overflow. It rejects direct
+`rex_run` calls targeting Runners sessions and skips old Runners tabs in main.
+Existing sessions and tabs stay in place. A matching name alone grants no
+write access. Each existing overflow session needs its own ownership or
+allowlist grant. Raw pane creation through `rex_api_call` is refused.
 
 ## Closing blocks when the work finishes
 
 A one-off command goes through `rex_run` with `wait_seconds`. The call creates
-the block with `rex run --json --focus=false`, records it as owned and
+the block without taking focus, records it as owned and
 reapable, waits with `rex wait`, returns its screen output, and closes the
 block with `rex block close`. Rex closes the window as well when that block
 was the last one in it. Set `keep_open` to `true` to leave the block up after
@@ -263,6 +295,7 @@ Unknown fields are rejected.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
+| `maxPanesPerWindow` | `8` | Positive integer limiting tiled panes in each main and overflow window. Set it at or below any Rex server pane limit. |
 | `writeAllowlist` | `[]` | Session IDs or labels rex-mcp may write to besides the ones it created. `"*"` is ignored with a warning. |
 | `unblockMethods` | `[]` | Blocked API methods to allow, such as `server.stop`. Patterns ending in `.*` match a prefix. |
 | `allowLua` | `false` | Allow `rex_action_do` with `script`, and init.lua actions. |
@@ -283,8 +316,8 @@ npm test
 `npm test` builds, runs the unit tests, then the integration test. The unit
 tests need no Rex server and include lifecycle, janitor, sweep planning, and
 CLI boundary checks. The integration test does need a Rex server: it creates a
-session named `rex-mcp-test-<random>`, runs every tool against it and kills it
-at the end. It checks that a waited `rex_run` returns output and closes its
+temporary project named `rex-mcp-test-<random>` and exercises every tool.
+It fills the main window, checks overflow and reuse, and removes both sessions. It checks that a waited `rex_run` returns output and closes its
 block, that `close_on_timeout` closes a timed-out block, that `keep_open`
 leaves the block, that a closed block leaves `rex_status.blocks`, that
 `rex-mcp close` removes a block this server created, that `rex-mcp cleanup
