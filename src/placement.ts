@@ -171,20 +171,14 @@ export function planPlacement(input: PlacementInput): PlacementPlan {
         };
       }
       if (helpersInW.length < 4) {
-        let bottomHelper = helpersInW[0]!;
-        let bestBottom = -Infinity;
-        for (const helper of helpersInW) {
-          const r = rectOf(rects, helper);
-          const bottom = r[1] + r[3];
-          if (bottom >= bestBottom) {
-            bestBottom = bottom;
-            bottomHelper = helper;
-          }
-        }
+        const widest = helpersInW.reduce((a, b) =>
+          rectOf(rects, b)[2] > rectOf(rects, a)[2] ? b : a,
+        );
+        const oneRow = helpersInW.every((id) => rectOf(rects, id)[1] === rectOf(rects, widest)[1]);
         return {
           kind: "split",
-          anchor: bottomHelper,
-          direction: "below",
+          anchor: widest,
+          direction: oneRow ? "below" : "right",
           ...(explicitRatio !== undefined ? { ratio: explicitRatio } : {}),
           parentBlock: anchorBlock,
           windowLabel: W.label,

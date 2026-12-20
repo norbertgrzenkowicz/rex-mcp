@@ -130,12 +130,12 @@ class StubRex {
   }
 }
 
-test("1 agent: right split with 0 helpers, below the bottom helper with 1-3, overflow at 4+", () => {
+test("1 agent: split down, halve each row, then overflow at four helpers", () => {
   const rects = {
     agent: [0, 0, 1, 1],
-    h1: [1, 0, 1, 1],
+    h1: [1, 0, 0.5, 1],
     h2: [1, 1, 1, 1],
-    h3: [2, 1, 1, 1],
+    h3: [1.5, 0, 0.5, 1],
     h4: [3, 0, 1, 1],
     h5: [3, 1, 1, 1],
   };
@@ -160,19 +160,19 @@ test("1 agent: right split with 0 helpers, below the bottom helper with 1-3, ove
 
   for (const [count, expectedAnchor] of [
     [1, "h1"],
-    [2, "h2"],
-    [3, "h3"],
+    [2, "h1"],
+    [3, "h2"],
   ] as const) {
     const ids = ["agent", ...Array.from({ length: count }, (_, i) => `h${i + 1}`)];
     const ownedBlocks = ownedMap(
       Object.fromEntries(ids.slice(1).map((id) => [id, { role: "helper" as const }])),
     );
     assert.deepEqual(
-      plan(viewWith([makeWindow("main", ids, rects)]), { anchorBlock: bid("agent"), ownedBlocks }),
+      plan(viewWith([makeWindow("main", ids, count < 3 ? { ...rects, h1: [1, 0, 1, 1] } : rects)]), { anchorBlock: bid("agent"), ownedBlocks }),
       {
         kind: "split",
         anchor: bid(expectedAnchor),
-        direction: "below",
+        direction: count === 1 ? "below" : "right",
         parentBlock: bid("agent"),
         windowLabel: "main",
       },
@@ -192,8 +192,8 @@ test("1 agent: right split with 0 helpers, below the bottom helper with 1-3, ove
     }),
     {
       kind: "split",
-      anchor: bid("h3"),
-      direction: "below",
+      anchor: bid("h2"),
+      direction: "right",
       ratio: 25,
       parentBlock: bid("agent"),
       windowLabel: "main",
